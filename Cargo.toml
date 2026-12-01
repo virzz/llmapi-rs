@@ -6,7 +6,6 @@ authors = ["Mozhu <mozhu233@outlook.com>"]
 description = "Multi-provider LLM API protocol conversion proxy"
 license = "MIT"
 repository = "https://github.com/virzz/llmapi-rs"
-homepage = "https://github.com/virzz/llmapi-rs"
 documentation = "https://docs.rs/llmapi"
 
 [lib]
