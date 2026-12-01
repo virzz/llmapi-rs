@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 pub type Extensions = Map<String, Value>;
@@ -67,14 +67,59 @@ pub enum LLMProtocol {
     Gemini,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LLMContent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Which protocol produced this content, when it matters for round-trips.
+    ///
+    /// Media kinds carry their own `source` (the payload itself), and both this
+    /// field and the kind are flattened into one map, so the tag is serialized
+    /// as `protocol` to keep the two `source` keys from colliding.
     pub source: Option<LLMProtocol>,
-    #[serde(flatten)]
     pub kind: LLMContentKind,
-    #[serde(default, flatten)]
     pub metadata: Extensions,
+}
+
+impl Serialize for LLMContent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = self.metadata.clone();
+        if let Some(source) = self.source {
+            map.insert(
+                "protocol".into(),
+                serde_json::to_value(source).map_err(serde::ser::Error::custom)?,
+            );
+        }
+        match serde_json::to_value(&self.kind).map_err(serde::ser::Error::custom)? {
+            Value::Object(kind) => map.extend(kind),
+            _ => return Err(serde::ser::Error::custom("content kind is not an object")),
+        }
+        map.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LLMContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Value::Object(mut map) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom("LLM content must be an object"));
+        };
+        let source = match map.remove("protocol") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(serde_json::from_value(value).map_err(serde::de::Error::custom)?),
+        };
+        // The kind is internally tagged, so it has to see the whole map.
+        let kind = serde_json::from_value::<LLMContentKind>(Value::Object(map.clone()))
+            .map_err(serde::de::Error::custom)?;
+        // Anything the kind does not claim is protocol-specific extra data.
+        if let Ok(Value::Object(claimed)) = serde_json::to_value(&kind) {
+            for key in claimed.keys() {
+                map.remove(key);
+            }
+        }
+        Ok(Self {
+            source,
+            kind,
+            metadata: map,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -392,4 +437,105 @@ pub fn joined_text(content: &[LLMContent]) -> String {
         .filter_map(LLMContent::text_value)
         .collect::<Vec<_>>()
         .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn round_trip(content: LLMContent) -> Value {
+        let value = serde_json::to_value(&content).expect("content serializes");
+        let decoded: LLMContent = serde_json::from_value(value.clone()).expect("content parses");
+        assert_eq!(decoded, content, "content must survive a round-trip");
+        value
+    }
+
+    #[test]
+    fn media_content_keeps_both_sources_apart() {
+        let content = LLMContent {
+            source: Some(LLMProtocol::AnthropicMessages),
+            kind: LLMContentKind::Image {
+                source: LLMMediaSource::Data {
+                    data: "aGk=".into(),
+                    media_type: Some("image/png".into()),
+                },
+                detail: Some("high".into()),
+            },
+            metadata: Extensions::new(),
+        };
+        let value = round_trip(content);
+        assert_eq!(value["protocol"], json!("anthropic_messages"));
+        assert_eq!(value["source"]["type"], json!("data"));
+        assert_eq!(value["source"]["data"], json!("aGk="));
+        assert_eq!(value["type"], json!("image"));
+    }
+
+    #[test]
+    fn media_content_without_a_protocol_omits_the_tag() {
+        let content = LLMContent {
+            source: None,
+            kind: LLMContentKind::File {
+                source: LLMMediaSource::FileId {
+                    file_id: "file-1".into(),
+                },
+                filename: None,
+                media_type: None,
+            },
+            metadata: Extensions::new(),
+        };
+        let value = round_trip(content);
+        assert!(value.get("protocol").is_none());
+        assert_eq!(value["source"]["file_id"], json!("file-1"));
+    }
+
+    #[test]
+    fn text_content_round_trips_with_annotations() {
+        let content = LLMContent {
+            source: Some(LLMProtocol::OpenAiResponses),
+            kind: LLMContentKind::Text {
+                text: "hello".into(),
+                annotations: vec![LLMAnnotation {
+                    source: LLMProtocol::OpenAiResponses,
+                    annotation_type: "url_citation".into(),
+                    start_index: Some(0),
+                    end_index: Some(5),
+                    url: Some("https://example.com".into()),
+                    title: None,
+                    file_id: None,
+                    filename: None,
+                    cited_text: None,
+                    metadata: Extensions::new(),
+                }],
+            },
+            metadata: Extensions::new(),
+        };
+        let value = round_trip(content);
+        assert_eq!(value["protocol"], json!("open_ai_responses"));
+        assert_eq!(
+            value["annotations"][0]["source"],
+            json!("open_ai_responses")
+        );
+    }
+
+    #[test]
+    fn tool_choice_round_trips() {
+        for choice in [
+            LLMToolChoice::Auto,
+            LLMToolChoice::None,
+            LLMToolChoice::Required,
+            LLMToolChoice::Function {
+                name: "lookup".into(),
+            },
+            LLMToolChoice::Raw {
+                value: json!({"mode": "custom"}),
+            },
+        ] {
+            let value = serde_json::to_value(&choice).expect("choice serializes");
+            assert_eq!(
+                serde_json::from_value::<LLMToolChoice>(value).expect("choice parses"),
+                choice
+            );
+        }
+    }
 }

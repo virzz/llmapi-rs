@@ -1,6 +1,9 @@
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -174,6 +177,9 @@ fn format_count(value: i64) -> String {
 pub(crate) struct Store {
     database: Arc<Database>,
     writer: OnceLock<mpsc::Sender<Write>>,
+    /// Records lost because the writer queue was full, so the loss stays
+    /// visible instead of vanishing with a single log line.
+    dropped: AtomicU64,
 }
 
 struct Database {
@@ -203,6 +209,7 @@ impl Store {
                 connection: OnceCell::new(),
             }),
             writer: OnceLock::new(),
+            dropped: AtomicU64::new(0),
         }
     }
 
@@ -216,6 +223,7 @@ impl Store {
                 counts: [None; 6],
             },
             interaction: false,
+            recorded: false,
         }
     }
 
@@ -241,7 +249,10 @@ impl Store {
             sender
         });
         if let Err(error) = writer.try_send(Write::Usage(snapshot)) {
-            tracing::warn!(%error, "token usage queue unavailable; dropping snapshot");
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped.is_multiple_of(100) {
+                tracing::warn!(%error, dropped, "token usage queue unavailable; dropping snapshots");
+            }
         }
     }
 
@@ -310,6 +321,8 @@ struct Record {
     store: Arc<Store>,
     snapshot: Snapshot,
     interaction: bool,
+    /// Set once the snapshot is queued, so a final flush cannot record it twice.
+    recorded: bool,
 }
 
 impl Record {
@@ -401,6 +414,20 @@ impl Record {
         {
             *saved = (*saved).max(incoming);
         }
+        self.recorded = true;
+        self.store.enqueue(self.snapshot.clone());
+    }
+
+    /// Records the request even when the upstream never reported usage.
+    ///
+    /// Some providers and aborted streams send no usage frame at all; without
+    /// this the request would vanish from the usage table along with the model
+    /// it was attributed to.
+    fn finish(&mut self) {
+        if self.recorded || self.snapshot.model.is_none() {
+            return;
+        }
+        self.recorded = true;
         self.store.enqueue(self.snapshot.clone());
     }
 
@@ -461,6 +488,7 @@ fn observe_response(
         .map(|r| r.model);
     let mut record = store.record(provider, model);
     record.interaction = interaction;
+    let provider = provider.to_owned();
     let sse = upstream
         .headers()
         .get(header::CONTENT_TYPE)
@@ -472,7 +500,15 @@ fn observe_response(
     let mut source = axum::body::Body::new(body).into_data_stream();
     let stream = async_stream::stream! {
         let mut decoder = sse.then(SseDecoder::default);
-        let mut json = (!sse && length.is_none_or(|n| n <= MAX_JSON_BODY_BYTES as u64)).then(Vec::new);
+        let oversized = length.is_some_and(|n| n > MAX_JSON_BODY_BYTES as u64);
+        if oversized {
+            tracing::debug!(
+                provider = provider.as_str(),
+                limit = MAX_JSON_BODY_BYTES,
+                "not accounting token usage for an oversized upstream body"
+            );
+        }
+        let mut json = (!sse && !oversized).then(Vec::new);
         while let Some(chunk) = source.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
@@ -489,6 +525,11 @@ fn observe_response(
                 }
             } else if let Some(buf) = &mut json {
                 if chunk.len() > MAX_JSON_BODY_BYTES - buf.len() {
+                    tracing::debug!(
+                        provider = provider.as_str(),
+                        limit = MAX_JSON_BODY_BYTES,
+                        "not accounting token usage for an oversized upstream body"
+                    );
                     json = None;
                 } else {
                     buf.extend_from_slice(&chunk);
@@ -508,6 +549,7 @@ fn observe_response(
         if let Some(buf) = json {
             record.parse(&buf);
         }
+        record.finish();
     };
     reqwest::Response::from(Response::from_parts(
         parts,
@@ -722,6 +764,51 @@ mod tests {
             assert!(report.contains("alpha") && report.contains(expected));
             assert!(!report.contains("later") && !report.contains("beta"));
         }
+    }
+
+    #[tokio::test]
+    async fn requests_without_usage_keep_their_model_attribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.db");
+        let store = Arc::new(Store::new(path.clone()));
+        let body = json!({"id":"chatcmpl_1","model":"echo-1","choices":[]}).to_string();
+        let response = Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(body.clone())
+            .unwrap()
+            .into();
+        let response = observe(
+            &Some(store.clone()),
+            "echo",
+            br#"{"model":"echo-1"}"#,
+            response,
+        );
+        assert_eq!(response.text().await.unwrap(), body);
+        store.flush().await;
+        drop(store);
+
+        let db = turso::Builder::new_local(path.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let conn = db.connect().unwrap();
+        let mut rows = conn
+            .query(
+                "SELECT provider, model, input_tokens, total_tokens FROM token_usage",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("a row per request");
+        assert_eq!(row.get_value(0).unwrap(), turso::Value::Text("echo".into()));
+        assert_eq!(
+            row.get_value(1).unwrap(),
+            turso::Value::Text("echo-1".into())
+        );
+        assert_eq!(row.get_value(2).unwrap(), turso::Value::Null);
+        assert_eq!(row.get_value(3).unwrap(), turso::Value::Null);
+        assert!(rows.next().await.unwrap().is_none());
     }
 
     #[tokio::test]

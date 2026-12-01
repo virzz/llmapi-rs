@@ -210,10 +210,13 @@ async fn collect_models(
 ) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     let mut response = first.response;
+    let mut pages = 0;
     for _ in 0..GEMINI_MAX_PAGES {
         let (page, next) = read_models_page(response, upstream, secrets).await?;
+        pages += 1;
         ids.extend(page);
         let Some(token) = next.filter(|_| upstream.protocol == Protocol::Gemini) else {
+            pages = 0;
             break;
         };
         let remaining = remaining_budget(deadline)?;
@@ -230,6 +233,12 @@ async fn collect_models(
         )
         .await?;
         response = probe.response;
+    }
+    if pages >= GEMINI_MAX_PAGES {
+        tracing::warn!(
+            pages,
+            "stopped reading the Gemini catalog at the pagination cap; the list may be incomplete"
+        );
     }
     if !upstream.models.is_empty() {
         ids.retain(|id| upstream.models.iter().any(|allowed| allowed == id));

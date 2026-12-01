@@ -315,6 +315,11 @@ impl StreamAdapter for OpenAiResponsesAdapter {
                 ensure_message_started(&mut events, state, &value);
                 let index = value["output_index"].as_u64().unwrap_or(0) as usize;
                 if let Some(content) = responses_output_item_from_value(&value["item"])? {
+                    // Later argument deltas only carry the item id (`fc_…`), so
+                    // remember the call id (`call_…`) the client must echo back.
+                    if let Some(call_id) = value["item"]["call_id"].as_str() {
+                        state.tool_item_ids.insert(index, call_id.to_string());
+                    }
                     state.open_content.insert(index);
                     events.push(LLMStreamEvent::ContentStart { index, content });
                 }
@@ -355,9 +360,17 @@ impl StreamAdapter for OpenAiResponsesAdapter {
                     signature: None,
                 }),
             "response.function_call_arguments.delta" => {
+                let index = value["output_index"].as_u64().unwrap_or(0) as usize;
+                // Prefer the call id over the item id: a tool result has to come
+                // back as `call_id`, and the two ids differ in Responses.
+                let id = value["call_id"]
+                    .as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| state.tool_item_ids.get(&index).cloned())
+                    .or_else(|| value["item_id"].as_str().map(ToString::to_string));
                 events.push(LLMStreamEvent::ToolCallDelta {
-                    index: value["output_index"].as_u64().unwrap_or(0) as usize,
-                    id: value["item_id"].as_str().map(ToString::to_string),
+                    index,
+                    id,
                     name: value["name"].as_str().map(ToString::to_string),
                     arguments_delta: value["delta"].as_str().unwrap_or_default().to_string(),
                 })
@@ -449,6 +462,9 @@ impl StreamAdapter for OpenAiResponsesAdapter {
                     if matches!(content.kind, LLMContentKind::ToolCall { .. }) {
                         item["call_id"] = json!(state.tool_call_ids.get(&target));
                         super::add_tool_call_extra_content(&mut item, content);
+                        state.pending_content.insert(target, content.clone());
+                    }
+                    if matches!(content.kind, LLMContentKind::Raw { .. }) {
                         state.pending_content.insert(target, content.clone());
                     }
                     state.content_kinds.insert(target, kind.clone());
@@ -600,7 +616,17 @@ impl StreamAdapter for OpenAiResponsesAdapter {
                             json!({"item_id": item_id, "output_index": target, "arguments": content}),
                         ));
                     }
-                    let mut item = completed_response_item(state, target, &item_id, &kind)?;
+                    let relayed = match state.pending_content.get(&target) {
+                        Some(content) if kind == "raw" => match &content.kind {
+                            LLMContentKind::Raw { value, .. } => Some(value.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let mut item = match relayed {
+                        Some(item) => item,
+                        None => completed_response_item(state, target, &item_id, &kind)?,
+                    };
                     if let Some(content) = state.pending_content.remove(&target) {
                         super::add_tool_call_extra_content(&mut item, &content);
                     }
@@ -785,12 +811,15 @@ fn responses_input_to_value(
     let mut input = Vec::new();
     for message in messages {
         let mut visible = Vec::new();
+        // Responses expects the assistant message before the `function_call`
+        // items that belong to it, whatever order the source protocol used.
+        let mut tool_calls = Vec::new();
         for content in &message.content {
             match &content.kind {
                 LLMContentKind::ToolCall { id, name, arguments } => {
                     let mut item = json!({"type": "function_call", "call_id": id.clone().unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4())), "name": name, "arguments": super::openai_chat::arguments_to_string(arguments)});
                     super::add_tool_call_extra_content(&mut item, content);
-                    input.push(item);
+                    tool_calls.push(item);
                 }
                 LLMContentKind::ToolResult { tool_call_id, content, is_error } => input.push(json!({"type": "function_call_output", "call_id": tool_call_id, "output": responses_tool_output_to_value(content)?, "status": if *is_error == Some(true) { "failed" } else { "completed" }})),
                 LLMContentKind::Reasoning { .. } => input.push(reasoning_to_responses(content)),
@@ -813,6 +842,7 @@ fn responses_input_to_value(
         if !visible.is_empty() {
             input.push(json!({"type": "message", "role": responses_role_name(message.role), "content": responses_message_content_to_value(&visible, message.role)?}));
         }
+        input.append(&mut tool_calls);
     }
     Ok((None, input))
 }
@@ -1135,7 +1165,16 @@ fn responses_output_item_from_value(item: &Value) -> Result<Option<LLMContent>, 
             },
             metadata: Extensions::new(),
         }),
-        _ => None,
+        // Items this proxy has no IR for (`web_search_call`, `computer_call`,
+        // `mcp_call`, …) are relayed verbatim instead of being dropped.
+        _ => Some(LLMContent {
+            source: Some(LLMProtocol::OpenAiResponses),
+            kind: LLMContentKind::Raw {
+                protocol: LLMProtocol::OpenAiResponses,
+                value: item.clone(),
+            },
+            metadata: Extensions::new(),
+        }),
     })
 }
 
@@ -1441,6 +1480,10 @@ fn content_id(content: &LLMContent) -> String {
     match &content.kind {
         LLMContentKind::ToolCall { .. } => format!("fc_{}", uuid::Uuid::new_v4()),
         LLMContentKind::Reasoning { .. } => format!("rs_{}", uuid::Uuid::new_v4()),
+        LLMContentKind::Raw { value, .. } => value["id"]
+            .as_str()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("raw_{}", uuid::Uuid::new_v4())),
         _ => format!("msg_{}", uuid::Uuid::new_v4()),
     }
 }
@@ -1464,6 +1507,16 @@ fn response_stream_item(content: &LLMContent, id: &str) -> Result<(String, Value
             return Err(AdapterError::Unsupported(
                 "Responses output stream cannot contain tool results".into(),
             ));
+        }
+        LLMContentKind::Raw {
+            protocol: LLMProtocol::OpenAiResponses,
+            value,
+        } if value["type"].is_string() => ("raw".into(), value.clone()),
+        LLMContentKind::Raw { protocol, value } => {
+            let item_type = value["type"].as_str().unwrap_or("unknown");
+            return Err(AdapterError::Unsupported(format!(
+                "OpenAI Responses cannot represent {protocol:?} output item `{item_type}`"
+            )));
         }
         _ => (
             "text".into(),
@@ -1722,5 +1775,92 @@ mod tests {
             assert!(chat_error.to_string().contains(item_type));
             assert!(anthropic_error.to_string().contains(item_type));
         }
+    }
+
+    #[test]
+    fn assistant_text_precedes_its_tool_calls_in_responses_input() {
+        let request = OpenAiChatAdapter::to_llm_request(json!({
+            "model": "gpt-5",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "Let me check", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+            ]
+        }))
+        .unwrap();
+        let value = OpenAiResponsesAdapter::from_llm_request(&request).unwrap();
+        let types = value["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            types,
+            vec![
+                "message",
+                "message",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+        assert_eq!(value["input"][1]["content"], "Let me check");
+        assert_eq!(value["input"][2]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn unknown_stream_output_items_are_relayed_to_responses_clients() {
+        let item = json!({"id": "ws_1", "type": "web_search_call", "status": "completed"});
+        let payloads = [
+            json!({"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": item}),
+            json!({"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": item}),
+        ];
+        let mut parse_state = StreamState::default();
+        let mut events = Vec::new();
+        for payload in payloads {
+            events.extend(
+                OpenAiResponsesAdapter::parse_stream_event(
+                    &SseEvent::json(None, &payload),
+                    &mut parse_state,
+                )
+                .unwrap(),
+            );
+        }
+        events.push(LLMStreamEvent::MessageEnd {
+            finish_reason: Some(LLMFinishReason::Completed),
+            usage: None,
+            metadata: Extensions::new(),
+        });
+
+        let output =
+            OpenAiResponsesAdapter::format_stream_events(&events, &mut StreamState::default())
+                .unwrap();
+        let values = output
+            .iter()
+            .map(|event| serde_json::from_str::<Value>(&event.data).unwrap())
+            .collect::<Vec<_>>();
+        let added = values
+            .iter()
+            .find(|value| value["type"] == "response.output_item.added")
+            .expect("the unknown item is still announced");
+        assert_eq!(added["item"]["type"], "web_search_call");
+        assert_eq!(added["item"]["id"], "ws_1");
+        let completed = values
+            .iter()
+            .find(|value| value["type"] == "response.completed")
+            .unwrap();
+        assert_eq!(completed["response"]["output"][0]["id"], "ws_1");
+        assert_eq!(
+            completed["response"]["output"][0]["type"],
+            "web_search_call"
+        );
+
+        // A chat client cannot express the item, but the stream stays usable.
+        let chat =
+            OpenAiChatAdapter::format_stream_events(&events, &mut StreamState::default()).unwrap();
+        assert!(
+            chat.iter()
+                .all(|event| !event.data.contains("web_search_call"))
+        );
     }
 }

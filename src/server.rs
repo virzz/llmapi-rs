@@ -40,6 +40,9 @@ pub struct AppState {
     pub lb: Arc<lb::State>,
     /// Upper bound for waiting on one LB member's response headers.
     pub lb_header_timeout: Duration,
+    /// Admission control for relayed WebSocket sessions, shared across config
+    /// reloads so a swap can never multiply the live-session budget.
+    pub ws_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// One atomically published config version plus its load-balancer cursors.
@@ -50,6 +53,7 @@ pub struct Runtime {
     pub config: Arc<Config>,
     pub lb: Arc<lb::State>,
     lb_header_timeout: Duration,
+    ws_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Runtime {
@@ -69,6 +73,9 @@ impl Runtime {
             config: Arc::new(config),
             lb,
             lb_header_timeout: lb::ATTEMPT_HEADER_TIMEOUT,
+            ws_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::proxy::MAX_WEBSOCKET_CONNECTIONS,
+            )),
         }
     }
 
@@ -113,6 +120,7 @@ impl ServerState {
             codex_headers,
             lb: runtime.lb.clone(),
             lb_header_timeout: runtime.lb_header_timeout,
+            ws_permits: runtime.ws_permits.clone(),
         }
     }
 }
@@ -163,27 +171,54 @@ async fn health(State(state): State<ServerState>) -> impl IntoResponse {
 }
 
 fn build_client(follow_redirects: bool) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(15));
+    let redirect = if follow_redirects {
+        // Credentials ride on every upstream request; never let a redirect
+        // hand them to a different origin.
+        auth::cross_origin_redirect_policy()
+    } else {
+        reqwest::redirect::Policy::none()
+    };
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(redirect);
     if !follow_redirects {
         // One member attempt must map to exactly one upstream request: no
         // redirects and no implicit protocol-NACK retries (for example an
         // HTTP/2 REFUSED_STREAM must surface as a normal LB failure).
-        builder = builder
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
+        builder = builder.retry(reqwest::retry::never());
     }
-    builder.build().unwrap_or_else(|err| {
-        warn!(target: "llmapi", error = %err, "failed to configure upstream client");
-        if follow_redirects {
-            reqwest::Client::new()
-        } else {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .unwrap_or_default()
-        }
-    })
+    builder
+        .build()
+        .or_else(|err| {
+            warn!(target: "llmapi", error = %err, "failed to configure upstream client");
+            // Rebuild with the same redirect policy: a failed build must not
+            // silently fall back to a redirect-following client.
+            let redirect = if follow_redirects {
+                auth::cross_origin_redirect_policy()
+            } else {
+                reqwest::redirect::Policy::none()
+            };
+            let mut builder = reqwest::Client::builder().redirect(redirect);
+            if !follow_redirects {
+                builder = builder.retry(reqwest::retry::never());
+            }
+            builder.build()
+        })
+        .unwrap_or_default()
+}
+
+/// Constant-time comparison for the server API key, so a byte-at-a-time match
+/// cannot be recovered from response timing.
+fn secret_eq(supplied: &str, expected: &str) -> bool {
+    let (supplied, expected) = (supplied.as_bytes(), expected.as_bytes());
+    if supplied.len() != expected.len() {
+        return false;
+    }
+    supplied
+        .iter()
+        .zip(expected)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
 }
 
 async fn require_api_key(
@@ -196,7 +231,10 @@ async fn require_api_key(
         Ok(None) => next.run(request).await,
         Ok(Some(expected)) => {
             let supplied = auth::extract_api_key(request.headers(), request.uri().query());
-            if supplied.as_deref() == Some(expected.as_str()) {
+            if supplied
+                .as_deref()
+                .is_some_and(|supplied| secret_eq(supplied, &expected))
+            {
                 next.run(request).await
             } else {
                 StatusCode::UNAUTHORIZED.into_response()
@@ -2686,5 +2724,45 @@ mod tests {
         assert_eq!(events[4]["choices"], json!([]));
         assert_eq!(events[4]["usage"]["prompt_tokens"], 7);
         assert_eq!(events[4]["usage"]["completion_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn responses_tool_stream_to_chat_uses_the_call_id_the_client_must_echo() {
+        let stream = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_t1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-5\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"fc_abc\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_abc\",\"name\":\"weather\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"sequence_number\":2,\"item_id\":\"fc_abc\",\"output_index\":0,\"delta\":\"{\\\"city\\\":\\\"Paris\\\"}\"}\n\n",
+            "event: response.function_call_arguments.done\ndata: {\"type\":\"response.function_call_arguments.done\",\"sequence_number\":3,\"item_id\":\"fc_abc\",\"output_index\":0,\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}\n\n",
+            "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"sequence_number\":4,\"output_index\":0,\"item\":{\"id\":\"fc_abc\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_abc\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":5,\"response\":{\"id\":\"resp_t1\",\"object\":\"response\",\"status\":\"completed\",\"model\":\"gpt-5\",\"output\":[{\"id\":\"fc_abc\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_abc\",\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}],\"usage\":{\"input_tokens\":7,\"output_tokens\":2,\"total_tokens\":9}}}\n\n"
+        );
+        let split = stream.find("Paris").unwrap();
+        let (upstream, _) = start_stream_upstream(vec![
+            stream.as_bytes()[..split].to_vec(),
+            stream.as_bytes()[split..].to_vec(),
+        ])
+        .await;
+        let proxy = start_proxy(test_config(&upstream)).await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/openai/chat/completions"))
+            .json(&json!({
+                "model": "gpt-5",
+                "messages": [{"role": "user", "content": "weather?"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let events = sse_json_events(&response.text().await.unwrap());
+        let call = events
+            .iter()
+            .find_map(|event| event["choices"][0]["delta"]["tool_calls"][0].as_object())
+            .expect("the chat client receives the tool call");
+        // `fc_abc` is only the Responses item id; a tool result has to be sent
+        // back as `call_id`.
+        assert_eq!(call["id"], "call_abc");
+        assert_eq!(call["function"]["name"], "weather");
     }
 }

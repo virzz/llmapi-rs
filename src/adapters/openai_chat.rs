@@ -207,8 +207,13 @@ impl ResponseAdapter for OpenAiChatAdapter {
             .enumerate()
             .map(|(fallback_index, choice)| {
                 let mut message = choice["message"].clone();
-                if message["role"].is_null() {
-                    message["role"] = json!("assistant");
+                // `Value::index_mut` panics on a non-object, so a malformed
+                // upstream `message` must be rejected instead of patched.
+                let Some(object) = message.as_object_mut() else {
+                    return Err(AdapterError::InvalidField("message"));
+                };
+                if object.get("role").is_none_or(Value::is_null) {
+                    object.insert("role".into(), json!("assistant"));
                 }
                 let parsed = parse_chat_message(&message)?;
                 let raw_reason = choice["finish_reason"].as_str();
@@ -450,24 +455,30 @@ impl StreamAdapter for OpenAiChatAdapter {
                         .to_string(),
                 });
             }
-            if delta.as_object().is_some_and(|object| {
-                object.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "role"
-                            | "content"
-                            | "reasoning_content"
-                            | "reasoning"
-                            | "refusal"
-                            | "annotations"
-                            | "tool_calls"
-                            | "function_call"
-                    )
-                })
-            }) {
+            // Protocol-specific extras (`audio`, vendor fields, …) only survive
+            // when the client also speaks chat, so they are relayed verbatim.
+            // Everything the IR already translated must be dropped from the
+            // relayed chunk, otherwise the client sees that content twice.
+            if let Some(extras) = untranslated_delta_keys(delta) {
+                let mut passthrough = value.clone();
+                if let Some(choices) = passthrough.get_mut("choices").and_then(Value::as_array_mut)
+                {
+                    for choice in choices {
+                        let Some(delta) = choice.get_mut("delta").and_then(Value::as_object_mut)
+                        else {
+                            continue;
+                        };
+                        delta.retain(|key, _| extras.iter().any(|extra| extra == key));
+                        // The translated events own the terminal state and usage.
+                        choice["finish_reason"] = Value::Null;
+                    }
+                }
+                passthrough
+                    .as_object_mut()
+                    .map(|value| value.remove("usage"));
                 events.push(LLMStreamEvent::Raw {
                     protocol: LLMProtocol::OpenAiChat,
-                    value: value.clone(),
+                    value: passthrough,
                 });
             }
             if let Some(reason) = choice["finish_reason"].as_str() {
@@ -491,9 +502,11 @@ impl OpenAiChatAdapter {
         state: &mut StreamState,
         include_usage: Option<bool>,
     ) -> Result<Vec<SseEvent>, AdapterError> {
+        let created = *state.created.get_or_insert_with(|| Utc::now().timestamp());
         let chunk = |state: &StreamState, delta, finish_reason, usage| {
             chat_stream_event(
                 state,
+                created,
                 delta,
                 finish_reason,
                 usage,
@@ -591,6 +604,10 @@ impl OpenAiChatAdapter {
                         finish_reason.map(chat_finish_reason_to_value),
                         None,
                     ));
+                    // Upstream usage is forwarded even when the client did not
+                    // opt in with `stream_options.include_usage`; only an
+                    // explicit `false` suppresses it. Converted streams cannot
+                    // recover the counters otherwise.
                     if include_usage != Some(false)
                         && let Some(usage) = &state.usage
                     {
@@ -613,17 +630,45 @@ impl OpenAiChatAdapter {
                     output.push(SseEvent::json(None, &json!({"error": error})));
                 }
                 LLMStreamEvent::Raw { protocol, value } => {
-                    if *protocol != LLMProtocol::OpenAiChat {
-                        return Err(AdapterError::Unsupported(format!(
-                            "OpenAI Chat cannot represent a {protocol:?} stream event"
-                        )));
+                    if *protocol == LLMProtocol::OpenAiChat {
+                        output.push(SseEvent::json(None, value));
+                    } else {
+                        // A chat client has no slot for e.g. a Responses
+                        // `web_search_call`; the rest of the stream stays usable.
+                        tracing::debug!(
+                            protocol = ?protocol,
+                            item_type = value["type"].as_str().unwrap_or("unknown"),
+                            "dropping a stream event OpenAI Chat cannot represent"
+                        );
                     }
-                    output.push(SseEvent::json(None, value));
                 }
             }
         }
         Ok(output)
     }
+}
+
+/// Delta keys that `parse_stream_event` turns into IR events. A raw
+/// pass-through chunk keeps only the others.
+const TRANSLATED_DELTA_KEYS: [&str; 8] = [
+    "role",
+    "content",
+    "reasoning_content",
+    "reasoning",
+    "refusal",
+    "annotations",
+    "tool_calls",
+    "function_call",
+];
+
+fn untranslated_delta_keys(delta: &Value) -> Option<Vec<String>> {
+    let object = delta.as_object()?;
+    let extras: Vec<String> = object
+        .keys()
+        .filter(|key| !TRANSLATED_DELTA_KEYS.contains(&key.as_str()))
+        .cloned()
+        .collect();
+    (!extras.is_empty()).then_some(extras)
 }
 
 fn parse_chat_message(value: &Value) -> Result<LLMMessage, AdapterError> {
@@ -866,6 +911,19 @@ fn chat_message_to_value(message: &LLMMessage) -> Result<Value, AdapterError> {
         .join("");
     if !reasoning.is_empty() {
         value.insert("reasoning_content".into(), json!(reasoning));
+    }
+    // Reasoning signatures (Gemini `thoughtSignature`, Anthropic thinking
+    // signatures) must travel back with the reasoning text, otherwise the
+    // upstream rejects the continued turn as unsigned.
+    if let Some(signature) = message
+        .content
+        .iter()
+        .find_map(|content| match &content.kind {
+            LLMContentKind::Reasoning { signature, .. } => signature.as_deref(),
+            _ => None,
+        })
+    {
+        value.insert("reasoning_signature".into(), json!(signature));
     }
     let refusal = message
         .content
@@ -1346,6 +1404,7 @@ fn ensure_content_started(
 
 fn chat_stream_event(
     state: &StreamState,
+    created: i64,
     delta: Value,
     finish_reason: Option<Value>,
     usage: Option<Value>,
@@ -1359,7 +1418,7 @@ fn chat_stream_event(
     } else {
         vec![json!({"index": 0, "delta": delta, "finish_reason": finish_reason})]
     };
-    let mut value = json!({"id": state.id, "object": "chat.completion.chunk", "created": Utc::now().timestamp(), "model": state.model, "choices": choices});
+    let mut value = json!({"id": state.id, "object": "chat.completion.chunk", "created": created, "model": state.model, "choices": choices});
     if let Some(usage) = usage {
         value["usage"] = usage;
     } else if explicit_usage {
@@ -1407,6 +1466,58 @@ mod tests {
     }
 
     #[test]
+    fn chat_upstream_request_keeps_the_reasoning_signature() {
+        use crate::adapters::anthropic::AnthropicAdapter;
+
+        let request = AnthropicAdapter::to_llm_request(json!({
+            "model": "claude-sonnet-4",
+            "max_tokens": 64,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "check weather", "signature": "sig-1"},
+                    {"type": "text", "text": "looking"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let chat = OpenAiChatAdapter::from_llm_request(&request).unwrap();
+        assert_eq!(chat["messages"][1]["reasoning_content"], "check weather");
+        assert_eq!(chat["messages"][1]["reasoning_signature"], "sig-1");
+    }
+
+    #[test]
+    fn chat_stream_chunks_share_one_created_timestamp() {
+        let mut state = StreamState::default();
+        let events = vec![
+            LLMStreamEvent::MessageStart {
+                id: Some("chatcmpl_fixed".into()),
+                model: Some("gpt".into()),
+                usage: None,
+            },
+            LLMStreamEvent::TextDelta {
+                index: 0,
+                text: "hi".into(),
+            },
+            LLMStreamEvent::MessageEnd {
+                finish_reason: Some(LLMFinishReason::Stop),
+                usage: None,
+                metadata: Extensions::new(),
+            },
+        ];
+        let chunks = OpenAiChatAdapter::format_stream_events_with_usage(&events, &mut state, None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.data.starts_with('{'))
+            .map(|event| serde_json::from_str::<Value>(&event.data).unwrap())
+            .collect::<Vec<_>>();
+        let created = chunks[0]["created"].clone();
+        assert!(created.as_i64().is_some(), "{created}");
+        assert!(chunks.iter().all(|chunk| chunk["created"] == created));
+        assert_eq!(state.created, created.as_i64());
+    }
+
+    #[test]
     fn chat_usage_and_finish_reason_are_normalized() {
         let response = OpenAiChatAdapter::to_llm_response(json!({
             "id": "chatcmpl_1", "model": "gpt", "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "tool_calls"}],
@@ -1448,6 +1559,41 @@ mod tests {
             "hello"
         );
         assert!(output["choices"][0]["message"]["content"].is_null());
+    }
+
+    #[test]
+    fn chat_stream_forwards_only_the_delta_keys_it_did_not_translate() {
+        let source = SseEvent::json(
+            None,
+            &json!({
+                "id": "chatcmpl_mixed",
+                "model": "gpt-4o",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"content": "hello", "vendor_trace": {"id": "t1"}},
+                    "finish_reason": "stop"
+                }]
+            }),
+        );
+        let normalized =
+            OpenAiChatAdapter::parse_stream_event(&source, &mut StreamState::default()).unwrap();
+        assert!(
+            normalized
+                .iter()
+                .any(|event| matches!(event, LLMStreamEvent::TextDelta { .. }))
+        );
+        let raw = normalized
+            .iter()
+            .find_map(|event| match event {
+                LLMStreamEvent::Raw { value, .. } => Some(value),
+                _ => None,
+            })
+            .expect("untranslated keys are relayed");
+        // The translated text must not be repeated in the relayed chunk.
+        assert_eq!(raw["choices"][0]["delta"]["vendor_trace"]["id"], "t1");
+        assert!(raw["choices"][0]["delta"].get("content").is_none());
+        assert!(raw["choices"][0]["finish_reason"].is_null());
+        assert!(raw.get("usage").is_none());
     }
 
     #[test]

@@ -176,8 +176,16 @@ impl RequestAdapter for GeminiAdapter {
         }
         if let Some(choice) = &request.tool_choice {
             let tool_config = value.entry("toolConfig").or_insert_with(|| json!({}));
-            tool_config["functionCallingConfig"] =
-                tool_choice_to_value(choice, &tool_config["functionCallingConfig"]);
+            // A caller-supplied (or deserialized) non-object `toolConfig` would
+            // make the `IndexMut` below panic; replace it with a fresh object.
+            if !tool_config.is_object() {
+                *tool_config = json!({});
+            }
+            let existing = tool_config
+                .get("functionCallingConfig")
+                .cloned()
+                .unwrap_or(Value::Null);
+            tool_config["functionCallingConfig"] = tool_choice_to_value(choice, &existing);
         }
         Ok(Value::Object(value))
     }
@@ -368,7 +376,17 @@ fn part_from_value(value: &Value) -> Result<LLMContent, AdapterError> {
                 tool_call_id: string(&result["id"]).unwrap_or(name),
                 content: result
                     .get("response")
-                    .map(|response| LLMContent::text(response.to_string()))
+                    .map(|response| {
+                        // `functionResponse.response` is a Struct, but providers
+                        // do send scalars; wrap them so the value is not
+                        // stringified twice when it is written back out.
+                        let text = if response.is_object() {
+                            response.to_string()
+                        } else {
+                            json!({"output": response}).to_string()
+                        };
+                        LLMContent::text(text)
+                    })
                     .into_iter()
                     .collect(),
                 is_error: result["response"].get("error").map(|_| true),
@@ -1771,6 +1789,22 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&output.last().unwrap().data).unwrap(),
             value
+        );
+    }
+
+    #[test]
+    fn non_object_function_response_is_not_double_quoted() {
+        let request = GeminiAdapter::to_llm_request(json!({
+            "model": "gemini-2.5-flash",
+            "contents": [{"role": "user", "parts": [
+                {"functionResponse": {"name": "weather", "response": "sunny"}}
+            ]}]
+        }))
+        .unwrap();
+        let value = GeminiAdapter::from_llm_request(&request).unwrap();
+        assert_eq!(
+            value["contents"][0]["parts"][0]["functionResponse"]["response"],
+            json!({"output": "sunny"})
         );
     }
 }

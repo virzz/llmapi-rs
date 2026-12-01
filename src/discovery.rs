@@ -101,31 +101,37 @@ impl Discovery {
         upstream: &UpstreamConfig,
         failed_url: &str,
     ) -> Result<String> {
-        let mut bindings = self.bindings.lock().await;
-        let binding = bindings.entry(name.to_owned()).or_insert_with(|| Binding {
-            source: upstream.clone(),
-            base_url: upstream.base_url.clone(),
-            instance_id: upstream.instance_id.clone(),
-            verified: false,
-        });
-        if binding.source != *upstream {
-            *binding = Binding {
+        // The scan below can take seconds, so only hold the bindings lock long
+        // enough to read the entry and mark it unverified; otherwise one slow
+        // provider would stall discovery for every other provider.
+        let (base_url, instance_id) = {
+            let mut bindings = self.bindings.lock().await;
+            let binding = bindings.entry(name.to_owned()).or_insert_with(|| Binding {
                 source: upstream.clone(),
                 base_url: upstream.base_url.clone(),
                 instance_id: upstream.instance_id.clone(),
                 verified: false,
-            };
-        }
-        if binding.verified && binding.base_url != failed_url {
-            return Ok(binding.base_url.clone());
-        }
-        binding.verified = false;
-        let observed = self.health(&binding.base_url).await;
-        let (base_url, id) = match (&binding.instance_id, observed) {
-            (None, Some(id)) => (binding.base_url.clone(), id),
-            (Some(expected), Some(id)) if expected == &id => (binding.base_url.clone(), id),
+            });
+            if binding.source != *upstream {
+                *binding = Binding {
+                    source: upstream.clone(),
+                    base_url: upstream.base_url.clone(),
+                    instance_id: upstream.instance_id.clone(),
+                    verified: false,
+                };
+            }
+            if binding.verified && binding.base_url != failed_url {
+                return Ok(binding.base_url.clone());
+            }
+            binding.verified = false;
+            (binding.base_url.clone(), binding.instance_id.clone())
+        };
+        let observed = self.health(&base_url).await;
+        let (base_url, id) = match (&instance_id, observed) {
+            (None, Some(id)) => (base_url, id),
+            (Some(expected), Some(id)) if expected == &id => (base_url, id),
             (Some(expected), _) => (
-                self.find(expected, candidates(&binding.base_url)?).await?,
+                self.find(expected, candidates(&base_url)?).await?,
                 expected.clone(),
             ),
             (None, None) => bail!(
@@ -149,9 +155,14 @@ impl Discovery {
                 save_atomic(&latest, path)?;
             }
         }
-        binding.base_url = base_url.clone();
-        binding.instance_id = Some(id);
-        binding.verified = true;
+        let mut bindings = self.bindings.lock().await;
+        // A concurrent recover for the same provider may have finished first;
+        // its verified binding wins over this older scan.
+        if let Some(binding) = bindings.get_mut(name).filter(|binding| !binding.verified) {
+            binding.base_url = base_url.clone();
+            binding.instance_id = Some(id);
+            binding.verified = true;
+        }
         Ok(base_url)
     }
 
@@ -214,20 +225,37 @@ fn candidates(base: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Rewrites an upstream request onto the address the instance was found at.
+///
+/// The discovered base decides scheme, host, and port; the request keeps its
+/// own path and query so the endpoint is unchanged. Credentials are never
+/// carried over from the discovered address.
 pub(crate) fn relocate(request: &str, base: &str) -> Result<String> {
-    let mut request = Url::parse(request)?;
-    let base = Url::parse(base)?;
-    request.set_host(base.host_str())?;
-    Ok(request.to_string())
+    let request = Url::parse(request)?;
+    let mut relocated = Url::parse(base)?;
+    relocated.set_path(request.path());
+    relocated.set_query(request.query());
+    relocated
+        .set_username("")
+        .map_err(|()| anyhow::anyhow!("invalid discovery base"))?;
+    relocated
+        .set_password(None)
+        .map_err(|()| anyhow::anyhow!("invalid discovery base"))?;
+    Ok(relocated.to_string())
 }
 
 fn save_atomic(config: &Config, path: &Path) -> Result<()> {
-    let temporary = path.with_file_name(format!(
-        ".{}.{}.{}",
-        path.file_stem().unwrap().to_string_lossy(),
-        uuid::Uuid::new_v4(),
-        path.extension().unwrap().to_string_lossy()
-    ));
+    // `file_stem`/`extension` are `None` for paths such as `/etc/llmapi`, so
+    // build the temporary name defensively instead of panicking.
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_owned());
+    let extension = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let temporary = path.with_file_name(format!(".{stem}.{}{extension}", uuid::Uuid::new_v4()));
     let result = (|| {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -473,6 +501,9 @@ mod tests {
             codex_headers: None,
             lb: Arc::new(crate::lb::State::new(&config)),
             lb_header_timeout: Duration::from_secs(30),
+            ws_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::proxy::MAX_WEBSOCKET_CONNECTIONS,
+            )),
         };
         for _ in 0..2 {
             let request = Request::builder()
@@ -492,6 +523,27 @@ mod tests {
         assert_eq!(updated.api_key.as_deref(), Some("secret"));
         assert_eq!(stored.providers["other"], config.providers["other"]);
         assert_eq!(stored.default, config.default);
+    }
+
+    #[test]
+    fn relocation_follows_the_discovered_scheme_host_and_port() {
+        assert_eq!(
+            relocate(
+                "http://192.168.1.9:8080/v1/messages?a=1",
+                "https://10.0.0.5:8443/v1"
+            )
+            .unwrap(),
+            "https://10.0.0.5:8443/v1/messages?a=1"
+        );
+        assert_eq!(
+            relocate("https://192.168.1.9/v1/messages", "https://10.0.0.5").unwrap(),
+            "https://10.0.0.5/v1/messages"
+        );
+        assert_eq!(
+            relocate("https://192.168.1.9/v1", "https://user:pass@10.0.0.5/v1").unwrap(),
+            "https://10.0.0.5/v1"
+        );
+        assert!(relocate("/v1/messages", "https://10.0.0.5").is_err());
     }
 
     #[tokio::test]

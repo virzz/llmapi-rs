@@ -114,10 +114,15 @@ impl SseEvent {
             }
         }
 
-        if data.is_empty() && event.event.is_none() && event.id.is_none() && event.retry.is_none() {
+        let data = data.join("\n");
+        if data.trim().is_empty() {
+            // Blocks that only carry `event:`/`id:`/`retry:` are keep-alives or
+            // framing from other producers; they hold no payload for any
+            // adapter, and yielding them would abort the stream with a parse
+            // error on an empty body.
             return Ok(None);
         }
-        event.data = data.join("\n");
+        event.data = data;
         Ok(Some(event))
     }
 }
@@ -132,6 +137,12 @@ impl SseDecoder {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some((end, delimiter_len)) = find_sse_delimiter(&self.buffer) {
+            // Check the complete event length before allocating or parsing it;
+            // otherwise a single oversized event bypasses the limit entirely
+            // and only the leftover fragment is ever measured.
+            if end > MAX_SSE_EVENT_BYTES {
+                return Err(AdapterError::StreamEventTooLarge);
+            }
             let event = self.buffer[..end].to_vec();
             self.buffer.drain(..end + delimiter_len);
             if let Some(event) = SseEvent::parse(&event)? {
@@ -180,12 +191,18 @@ pub struct StreamState {
     pub content_annotations: BTreeMap<usize, Vec<LLMAnnotation>>,
     pub tool_names: BTreeMap<usize, String>,
     pub tool_call_ids: BTreeMap<usize, String>,
+    /// Responses-style item ids (`fc_…`) mapped to the call id (`call_…`) that
+    /// the client must echo back, keyed by output index.
+    pub tool_item_ids: BTreeMap<usize, String>,
     pub completed_items: Vec<Value>,
     pub tool_indices: BTreeMap<usize, usize>,
     pub pending_content: BTreeMap<usize, LLMContent>,
     pub sequence_number: u64,
     pub finish_reason: Option<LLMFinishReason>,
     pub usage: Option<LLMUsage>,
+    /// Unix timestamp pinned when the conversion started, so every chunk of one
+    /// response reports the same `created` value.
+    pub created: Option<i64>,
 }
 
 impl StreamState {
@@ -498,7 +515,12 @@ pub(super) fn content_extensions_for(content: &LLMContent, target: LLMProtocol) 
 }
 
 pub(super) fn annotation_from_openai(value: &Value, source: LLMProtocol) -> LLMAnnotation {
-    let details = value.get("url_citation").unwrap_or(value);
+    // OpenAI Chat nests the citation payload under a key named after the
+    // annotation type; Responses sends it flat.
+    let details = value
+        .get("url_citation")
+        .or_else(|| value.get("file_citation"))
+        .unwrap_or(value);
     LLMAnnotation {
         source,
         annotation_type: value["type"].as_str().unwrap_or("unknown").to_string(),
@@ -559,9 +581,11 @@ pub(super) fn annotation_to_openai(
     insert_annotation_field(&mut details, "title", annotation.title.as_deref());
     insert_annotation_field(&mut details, "file_id", annotation.file_id.as_deref());
     insert_annotation_field(&mut details, "filename", annotation.filename.as_deref());
-    if target == LLMProtocol::OpenAiChat && annotation_type == "url_citation" {
+    if target == LLMProtocol::OpenAiChat {
+        // Chat Completions nests every annotation payload under a key named
+        // after its type, e.g. `{"type":"file_citation","file_citation":{…}}`.
         details.remove("type");
-        Ok(json!({"type": "url_citation", "url_citation": details}))
+        Ok(json!({"type": annotation_type, annotation_type: details}))
     } else {
         Ok(Value::Object(details))
     }
@@ -806,6 +830,22 @@ mod tests {
             annotation_to_anthropic(&normalized),
             Err(AdapterError::Unsupported(_))
         ));
+
+        // A Responses file citation is not representable by Chat Completions.
+        assert!(matches!(
+            annotation_to_openai(&normalized, LLMProtocol::OpenAiChat),
+            Err(AdapterError::Unsupported(_))
+        ));
+
+        // Chat Completions nests the payload under the annotation type.
+        let chat_source = annotation_from_openai(&file, LLMProtocol::OpenAiChat);
+        let chat = annotation_to_openai(&chat_source, LLMProtocol::OpenAiChat).unwrap();
+        assert_eq!(chat["type"], "file_citation");
+        assert_eq!(chat["file_citation"]["file_id"], "file_1");
+        assert_eq!(chat["file_citation"]["filename"], "guide.pdf");
+        let reparsed = annotation_from_openai(&chat, LLMProtocol::OpenAiChat);
+        assert_eq!(reparsed.file_id.as_deref(), Some("file_1"));
+        assert_eq!(reparsed.filename.as_deref(), Some("guide.pdf"));
     }
 
     #[test]
@@ -843,6 +883,20 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.as_deref(), Some("delta"));
         assert_eq!(events[0].data, "{\"text\":\"你\"}");
+    }
+
+    #[test]
+    fn decoder_skips_keep_alive_blocks_without_a_payload() {
+        let mut decoder = SseDecoder::default();
+        let events = decoder
+            .push(b"event: ping\n\nid: 7\n\nretry: 1000\n\ndata: keep\n\n")
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "keep");
+
+        // A `data:` line with nothing after it has no payload either.
+        let events = decoder.push(b"event: error\ndata:\n\n").unwrap();
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]

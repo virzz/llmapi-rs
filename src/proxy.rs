@@ -6,6 +6,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tracing::{debug, error, info, warn};
 
@@ -29,6 +30,12 @@ use super::{
 };
 
 pub(crate) const MAX_JSON_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on concurrently relayed WebSocket sessions. Each session pins
+/// two sockets and a task, so an unbounded count is a cheap denial of service.
+pub(crate) const MAX_WEBSOCKET_CONNECTIONS: usize = 128;
+/// A session that carries no frame in either direction for this long is closed
+/// so a client cannot pin resources by simply staying silent.
+const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
 const RESPONSE_MODE_HEADER: &str = "x-llmapi-response-mode";
 
@@ -171,7 +178,18 @@ pub async fn handle_with_websocket(
         }
         let upstream = upstream.clone();
         let query = request.uri().query().map(ToString::to_string);
+        let Ok(permit) = Arc::clone(&state.ws_permits).try_acquire_owned() else {
+            return protocol_error_response(
+                &route.input,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many concurrent WebSocket sessions",
+                "api_error",
+            );
+        };
         return websocket.on_upgrade(move |socket| {
+            // Held for the lifetime of the session; dropping the future (or the
+            // session ending) releases the slot.
+            let _permit = permit;
             proxy_websocket(state, name, headers, upstream, query, socket)
         });
     }
@@ -318,11 +336,11 @@ pub async fn handle_with_websocket(
     let upstream = provider
         .as_upstream()
         .expect("non-lb provider resolves to an upstream");
-    if let Err(reason) = check_request_model(upstream, &body) {
+    if let Err(err) = check_request_model(upstream, &body) {
         return protocol_error_response(
             &input,
             StatusCode::BAD_REQUEST,
-            reason,
+            err.message(),
             "invalid_request_error",
         );
     }
@@ -433,12 +451,12 @@ async fn proxy_interactions(
         }
     };
     if endpoint == InteractionsEndpoint::Create
-        && let Err(reason) = check_request_model(upstream, &body)
+        && let Err(err) = check_request_model(upstream, &body)
     {
         return protocol_error_response(
             &input,
             StatusCode::BAD_REQUEST,
-            reason,
+            err.message(),
             "invalid_request_error",
         );
     }
@@ -602,49 +620,153 @@ async fn proxy_websocket(
     };
     let (mut client_sink, mut client_stream) = client.split();
     let (mut upstream_sink, mut upstream_stream) = upstream_socket.split();
-    let rejected = tokio::select! {
-        reason = async {
-            while let Some(message) = client_stream.next().await {
-                let Some(message) = message.ok() else { break };
+    let ending = tokio::select! {
+        ending = async {
+            loop {
+                let message = match next_frame(&mut client_stream, WEBSOCKET_IDLE_TIMEOUT).await {
+                    Next::Frame(Ok(message)) => message,
+                    Next::Frame(Err(_)) | Next::Ended => return End::Client { closed: false },
+                    Next::Idle => return End::Idle,
+                };
                 let payload = match &message {
                     AxumMessage::Text(text) => Some(text.as_bytes()),
                     AxumMessage::Binary(bytes) => Some(bytes.as_ref()),
                     _ => None,
                 };
                 if let Some(payload) = payload
+                    && websocket_requires_model_check(payload)
                     && let Err(reason) = check_request_model(&upstream, payload)
                 {
-                    return Some(reason);
+                    return End::Policy(reason.message());
                 }
-                let Some(message) = axum_to_tungstenite(message) else { break };
-                if upstream_sink.send(message).await.is_err() { break; }
+                let closed = matches!(message, AxumMessage::Close(_));
+                let Some(message) = axum_to_tungstenite(message) else {
+                    return End::Client { closed: false };
+                };
+                if upstream_sink.send(message).await.is_err() {
+                    return End::Client { closed };
+                }
+                if closed {
+                    return End::Client { closed: true };
+                }
             }
-            None
-        } => reason,
-        _ = async {
-            while let Some(message) = upstream_stream.next().await {
-                let Some(message) = message.ok() else { break };
-                let Some(message) = tungstenite_to_axum(message) else { break; };
+        } => ending,
+        ending = async {
+            loop {
+                let message = match next_frame(&mut upstream_stream, WEBSOCKET_IDLE_TIMEOUT).await {
+                    Next::Frame(Ok(message)) => message,
+                    Next::Frame(Err(_)) | Next::Ended => return End::Upstream { closed: false },
+                    Next::Idle => return End::Idle,
+                };
+                let closed = matches!(message, tokio_tungstenite::tungstenite::Message::Close(_));
+                let Some(message) = tungstenite_to_axum(message) else {
+                    return End::Upstream { closed: false };
+                };
                 match &message {
                     AxumMessage::Text(text) => crate::usage::websocket(&state.usage, &name, text.as_bytes()),
                     AxumMessage::Binary(bytes) => crate::usage::websocket(&state.usage, &name, bytes),
                     _ => {}
                 }
-                if client_sink.send(message).await.is_err() { break; }
+                if client_sink.send(message).await.is_err() {
+                    return End::Upstream { closed };
+                }
+                if closed {
+                    return End::Upstream { closed: true };
+                }
             }
-        } => None,
+        } => ending,
     };
-    if let Some(reason) = rejected {
-        let _ = client_sink
-            .send(AxumMessage::Close(Some(CloseFrame {
-                code: close_code::POLICY,
-                reason: reason.into(),
-            })))
+    // Half-close whichever side is still open, so the peer observes a clean
+    // WebSocket close instead of a dropped connection that outlives this task.
+    let (to_client, to_upstream): (Option<Option<CloseFrame>>, Option<Option<CloseFrame>>) =
+        match ending {
+            End::Policy(reason) => (
+                Some(Some(CloseFrame {
+                    code: close_code::POLICY,
+                    reason: reason.into(),
+                })),
+                Some(None),
+            ),
+            End::Idle => (
+                Some(Some(CloseFrame {
+                    code: close_code::AWAY,
+                    reason: "websocket idle timeout".into(),
+                })),
+                Some(None),
+            ),
+            End::Client { closed } => (None, (!closed).then_some(None)),
+            End::Upstream { closed } => ((!closed).then_some(None), None),
+        };
+    if let Some(frame) = to_client {
+        let _ = client_sink.send(AxumMessage::Close(frame)).await;
+    }
+    if let Some(frame) = to_upstream {
+        let _ = upstream_sink
+            .send(tokio_tungstenite::tungstenite::Message::Close(frame.map(
+                |frame| tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: frame.code.into(),
+                    reason: frame.reason.to_string().into(),
+                },
+            )))
             .await;
+    }
+    let _ = client_sink.close().await;
+    let _ = upstream_sink.close().await;
+}
+
+/// How one half of a relayed WebSocket session finished.
+enum End {
+    /// The client closed or went away; `closed` records whether its close frame
+    /// was already relayed upstream.
+    Client { closed: bool },
+    /// The upstream closed or went away; `closed` records whether its close
+    /// frame was already relayed to the client.
+    Upstream { closed: bool },
+    /// The model allowlist rejected a client frame.
+    Policy(&'static str),
+    /// Neither side sent a frame for `WEBSOCKET_IDLE_TIMEOUT`.
+    Idle,
+}
+
+/// Result of waiting for one frame: a frame, a silent peer, or a closed stream.
+enum Next<T> {
+    Frame(T),
+    Idle,
+    Ended,
+}
+
+/// Wait for the next frame, giving up after `idle` so a silent peer cannot pin
+/// a relay task (and its connection slot) forever.
+async fn next_frame<S>(stream: &mut S, idle: Duration) -> Next<S::Item>
+where
+    S: futures_util::Stream + Unpin,
+{
+    match tokio::time::timeout(idle, stream.next()).await {
+        Ok(Some(frame)) => Next::Frame(frame),
+        Ok(None) => Next::Ended,
+        Err(_) => Next::Idle,
     }
 }
 
-fn check_request_model(upstream: &UpstreamConfig, body: &[u8]) -> Result<(), &'static str> {
+/// Why a per-provider model allowlist check failed.
+#[derive(Debug)]
+enum ModelCheckError {
+    /// The body is not an object with a string `model`: a client error, and
+    /// never recoverable by retrying on another member.
+    InvalidRequest(&'static str),
+    /// The model is not allowed by this member: another member may allow it.
+    NotAllowed(&'static str),
+}
+
+impl ModelCheckError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(message) | Self::NotAllowed(message) => message,
+        }
+    }
+}
+
+fn check_request_model(upstream: &UpstreamConfig, body: &[u8]) -> Result<(), ModelCheckError> {
     if upstream.models.is_empty() {
         return Ok(());
     }
@@ -655,11 +777,29 @@ fn check_request_model(upstream: &UpstreamConfig, body: &[u8]) -> Result<(), &'s
     }
 
     let request = serde_json::from_slice::<RequestModel>(body)
-        .map_err(|_| "request requires a valid model")?;
+        .map_err(|_| ModelCheckError::InvalidRequest("request requires a valid model"))?;
     if !upstream.allows_model(&request.model) {
-        return Err("model is not allowed by this provider");
+        return Err(ModelCheckError::NotAllowed(
+            "model is not allowed by this provider",
+        ));
     }
     Ok(())
+}
+
+/// Only the event that actually creates an upstream response carries a model.
+/// Follow-up events (`conversation.item.create`, `input_text.delta`, …) must
+/// pass through unchecked; otherwise an allowlisted WebSocket session dies on
+/// its second frame.
+fn websocket_requires_model_check(payload: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<Value>(payload) else {
+        // Not a JSON event (e.g. a binary audio frame): leave it alone.
+        return false;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some(kind) => kind == "response.create",
+        // Untyped JSON frames keep the historical behaviour.
+        None => true,
+    }
 }
 
 fn axum_to_tungstenite(message: AxumMessage) -> Option<tokio_tungstenite::tungstenite::Message> {
@@ -1192,9 +1332,19 @@ async fn attempt_member(
         return Attempt::Switch("provider is not configured".into());
     };
     if let LbRequest::Generate { body, .. } = request
-        && let Err(reason) = check_request_model(upstream, body)
+        && let Err(err) = check_request_model(upstream, body)
     {
-        return Attempt::Switch(reason.into());
+        return match err {
+            // A malformed body is not member-specific: fail it immediately
+            // instead of replaying it against every member and reporting 503.
+            ModelCheckError::InvalidRequest(message) => Attempt::Response(protocol_error_response(
+                &request.input(),
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+            )),
+            ModelCheckError::NotAllowed(message) => Attempt::Switch(message.into()),
+        };
     }
     if upstream.protocol == Protocol::Codex && state.codex_headers.is_none() {
         return Attempt::Switch("Codex credentials are unavailable".into());
@@ -1241,15 +1391,38 @@ async fn attempt_member(
         },
     };
     let timeout = state.lb_header_timeout;
+    // A request whose body has already been delivered must not be replayed on a
+    // different member: a generation is billable and non-idempotent. Fail over
+    // on transport errors only for bodyless methods or genuine pre-request
+    // (connect) failures, mirroring the discovery path in `send_plan`.
+    let replayable = matches!(plan.method, Method::GET | Method::HEAD);
     let upstream_response = match send_plan(state, member, &plan, Some(timeout)).await {
         Ok(response) => response,
-        Err(SendError::Timeout) => {
+        Err(SendError::Timeout) if replayable => {
             return Attempt::Switch(format!(
                 "response header timeout after {}ms",
                 timeout.as_millis()
             ));
         }
-        Err(SendError::Request(err)) => return Attempt::Switch(redact::transport_error(err)),
+        Err(SendError::Timeout) => {
+            return Attempt::Response(protocol_error_response(
+                &request.input(),
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream response header timeout; the request was already sent and is not replayed",
+                "api_error",
+            ));
+        }
+        Err(SendError::Request(err)) if replayable || err.is_connect() => {
+            return Attempt::Switch(redact::transport_error(err));
+        }
+        Err(SendError::Request(err)) => {
+            return Attempt::Response(protocol_error_response(
+                &request.input(),
+                StatusCode::BAD_GATEWAY,
+                &redact::transport_error(err),
+                "api_error",
+            ));
+        }
         Err(SendError::Discovery(message)) => return Attempt::Switch(message),
     };
     if lb::is_retryable_status(upstream_response.status()) {
@@ -1444,7 +1617,12 @@ fn websocket_url(base_url: &str, path: &str, query: Option<&str>) -> String {
 
 fn forwarded_query(query: &str) -> Option<String> {
     let values: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
-        .filter(|(key, _)| key != "key" && key != "llmapi_response_mode")
+        // Strip every query parameter that can carry a credential, so a key is
+        // never both consumed for authentication and relayed upstream.
+        .filter(|(key, _)| {
+            key != "llmapi_response_mode"
+                && !crate::auth::API_KEY_QUERY_KEYS.contains(&key.as_ref())
+        })
         .collect();
     if values.is_empty() {
         return None;
@@ -1583,7 +1761,7 @@ async fn converted_error_response(
                 .and_then(|value| value.get("message"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or_else(|| std::str::from_utf8(&body).unwrap_or("upstream request failed"));
+        .unwrap_or_else(|| upstream_error_message(&body));
     let error_type = error
         .and_then(|error| error.get("type"))
         .and_then(Value::as_str)
@@ -1591,6 +1769,21 @@ async fn converted_error_response(
     let mut response = protocol_error_response(input, status, message, error_type);
     copy_response_metadata_headers(&headers, response.headers_mut());
     response
+}
+
+/// Upstream failures sometimes answer with HTML (gateway and proxy error
+/// pages). Relaying that would leak the upstream's internals into the client
+/// error payload, so only short plain-text bodies are used as the message.
+fn upstream_error_message(body: &[u8]) -> &str {
+    const MAX_MESSAGE_BYTES: usize = 512;
+    let Ok(text) = std::str::from_utf8(body) else {
+        return "upstream request failed";
+    };
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_MESSAGE_BYTES || text.contains('<') {
+        return "upstream request failed";
+    }
+    text
 }
 
 pub(crate) async fn read_upstream_body(
@@ -1926,6 +2119,23 @@ fn wants_upstream_raw(uri: &axum::http::Uri, headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_error_pages_do_not_leak_into_client_errors() {
+        assert_eq!(
+            upstream_error_message(b"<html><body>502 Bad Gateway</body></html>"),
+            "upstream request failed"
+        );
+        assert_eq!(upstream_error_message(b"   "), "upstream request failed");
+        assert_eq!(
+            upstream_error_message(&[0xff, 0xfe]),
+            "upstream request failed"
+        );
+        assert_eq!(
+            upstream_error_message(b"  quota exceeded  "),
+            "quota exceeded"
+        );
+    }
 
     #[test]
     fn removes_auth_and_internal_query_parameters_from_upstream_url() {

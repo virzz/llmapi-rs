@@ -231,12 +231,24 @@ fn is_sensitive_key(key: &str) -> bool {
             | "apikey"
             | "api-key"
             | "x-api-key"
+            // The proxy itself forwards this as a credential header.
+            | "x-goog-api-key"
             | "access_token"
             | "refresh_token"
             | "token"
             | "password"
             | "secret"
             | "authorization"
+            // Signed-URL credentials (AWS S3 / GCS presigned links).
+            | "sig"
+            | "signature"
+            | "x-amz-signature"
+            | "x-amz-credential"
+            | "x-amz-security-token"
+            | "x-goog-signature"
+            | "x-goog-credential"
+            | "googleaccessid"
+            | "awsaccesskeyid"
     )
 }
 

@@ -34,18 +34,25 @@ pub fn from_gemini_catalog(mut value: Value) -> Result<Value, &'static str> {
         None => Vec::new(),
         Some(_) => return Err("Gemini models response has an invalid models array"),
     };
+    // A catalog is a list of independent entries: drop the invalid ones
+    // instead of failing the whole conversion for a single bad model.
     entries.retain(|entry| {
         entry["supportedGenerationMethods"]
             .as_array()
             .is_none_or(|methods| methods.iter().any(|method| method == "generateContent"))
+            && entry["name"]
+                .as_str()
+                .and_then(|name| name.strip_prefix("models/"))
+                .is_some_and(|id| !id.is_empty())
     });
     for entry in &mut entries {
-        let id = entry["name"]
+        let Some(id) = entry["name"]
             .as_str()
             .and_then(|name| name.strip_prefix("models/"))
-            .filter(|id| !id.is_empty())
-            .ok_or("Gemini model has no valid name")?
-            .to_owned();
+            .map(str::to_owned)
+        else {
+            continue;
+        };
         for (source, target) in [
             ("displayName", "display_name"),
             ("inputTokenLimit", "context_window"),
@@ -120,8 +127,13 @@ fn to_codex_model(value: &Value) -> Result<Value, &'static str> {
                 .get("model_messages")
                 .and_then(|messages| messages.get("instructions_template"))
                 .is_none()
+                // `merge_missing` leaves a non-object `model_messages` alone, and
+                // `Value::index_mut` would panic on it; only write into objects.
+                && let Some(messages) = model.get_mut("model_messages").and_then(Value::as_object_mut)
             {
-                model["model_messages"]["instructions_template"] = instructions.clone();
+                // The catalog default may already be present, but the source
+                // deliberately left it unset, so `base_instructions` wins.
+                messages.insert("instructions_template".into(), instructions.clone());
             }
         } else if let Some(instructions) = source
             .get("model_messages")
@@ -272,6 +284,15 @@ fn to_api_model(value: &Value) -> Result<Value, &'static str> {
         "created": value.get("created").and_then(Value::as_u64).unwrap_or(0),
         "owned_by": value.get("owned_by").and_then(Value::as_str).unwrap_or(if slug.starts_with("deepseek-") { "deepseek" } else { "unknown" }),
     });
+    // Keep the descriptive metadata a Codex catalog carries; plain OpenAI
+    // clients ignore unknown fields, and dropping it makes the converted
+    // catalog useless for anything that reads model cards.
+    let fields = model.as_object_mut().ok_or("invalid model object")?;
+    for field in ["context_window", "max_output_tokens"] {
+        if let Some(field_value) = value.get(field) {
+            fields.insert(field.into(), field_value.clone());
+        }
+    }
     if slug.starts_with("deepseek-") {
         let fields = model.as_object_mut().ok_or("invalid model object")?;
         if value.get("created").is_none() {
@@ -347,6 +368,8 @@ mod tests {
         assert_eq!(api["data"][0]["id"], "gpt-6-sol");
         assert_eq!(api["data"][0]["created"], 1790035200);
         assert_eq!(api["data"][0]["owned_by"], "openai");
+        // Converting back keeps the model card instead of dropping it.
+        assert_eq!(api["data"][0]["context_window"], 272000);
         assert_eq!(for_client(codex.clone(), true).unwrap(), codex);
         let both = json!({"models": [], "data": []});
         assert_eq!(

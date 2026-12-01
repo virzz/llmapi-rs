@@ -24,6 +24,11 @@ pub struct Route {
 }
 
 pub fn detect_route(path: &str) -> Option<Route> {
+    // Clients routinely append a trailing slash; treat it as the same route.
+    let path = match path.strip_suffix('/') {
+        Some(stripped) if !stripped.is_empty() => stripped,
+        _ => path,
+    };
     if let Some(input) = detect_endpoint(path) {
         return Some(Route {
             provider: None,
@@ -34,7 +39,7 @@ pub fn detect_route(path: &str) -> Option<Route> {
     let named = path
         .strip_prefix('/')?
         .split_once('/')
-        .filter(|(provider, _)| !provider.is_empty());
+        .filter(|(provider, _)| !provider.is_empty() && !matches!(*provider, "." | ".."));
     if let Some((provider, endpoint)) = named
         && let Some(input) = detect_endpoint(&format!("/{endpoint}"))
     {
@@ -189,6 +194,23 @@ mod tests {
     #[test]
     fn rejects_unknown_routes() {
         assert_eq!(detect_route("/too/many/responses"), None);
+    }
+
+    #[test]
+    fn normalizes_trailing_slashes_and_rejects_dot_providers() {
+        assert_eq!(
+            detect_route("/anthropic/chat/completions/"),
+            Some(Route {
+                provider: Some("anthropic".into()),
+                input: InputFormat::OpenAiChat,
+            })
+        );
+        assert_eq!(
+            detect_route("/messages/").unwrap().input,
+            InputFormat::AnthropicMessages
+        );
+        assert_eq!(detect_route("/../messages"), None);
+        assert_eq!(detect_route("/./responses"), None);
     }
 
     #[test]

@@ -109,14 +109,23 @@ pub(crate) fn watch_auth(path: Option<PathBuf>) -> watch::Receiver<Option<Header
     receiver
 }
 
+/// The Codex CLI user agent. Derived from [`CLIENT_VERSION`] so the two can
+/// never drift apart.
+fn user_agent() -> HeaderValue {
+    static USER_AGENT: std::sync::OnceLock<HeaderValue> = std::sync::OnceLock::new();
+    USER_AGENT
+        .get_or_init(|| {
+            HeaderValue::from_str(&format!("codex_cli_rs/{CLIENT_VERSION}"))
+                .expect("CLIENT_VERSION is a valid header value")
+        })
+        .clone()
+}
+
 pub(crate) fn apply_headers(headers: &mut HeaderMap, auth: &HeaderMap, stream: bool) {
     headers.extend(auth.clone());
     headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
     headers.insert("version", HeaderValue::from_static(CLIENT_VERSION));
-    headers.insert(
-        header::USER_AGENT,
-        HeaderValue::from_static("codex_cli_rs/0.171.0"),
-    );
+    headers.insert(header::USER_AGENT, user_agent());
     headers.insert(
         "openai-beta",
         HeaderValue::from_static("responses=experimental"),

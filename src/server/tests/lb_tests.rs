@@ -1133,6 +1133,54 @@ async fn websocket_enforces_the_allowlist_on_each_request() {
     assert!(matches!(reply, Message::Close(Some(frame)) if frame.code == CloseCode::Policy));
 }
 
+#[tokio::test]
+async fn websocket_relays_client_events_that_carry_no_model() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+
+    let upstream = serve(Router::new().route("/responses", any(ws_echo))).await;
+    let mut config = config_with(&["a"], &[("a", &upstream, Protocol::OpenAiResponses)]);
+    config
+        .providers
+        .get_mut("a")
+        .unwrap()
+        .as_upstream_mut()
+        .unwrap()
+        .models = vec!["allowed".into()];
+    let proxy = start_proxy(config).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{proxy}/a/responses"))
+        .await
+        .unwrap();
+
+    // Only `response.create` names a model; the follow-up events of a session
+    // must reach the upstream instead of closing the socket.
+    for event in [
+        json!({"type": "conversation.item.create", "item": {"type": "message"}}),
+        json!({"type": "conversation.item.input_text.delta", "delta": "hi"}),
+        json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"}),
+    ] {
+        let text = event.to_string();
+        socket
+            .send(Message::Text(text.clone().into()))
+            .await
+            .unwrap();
+        let reply = socket.next().await.unwrap().unwrap();
+        assert_eq!(reply.to_text().unwrap(), format!("echo:{text}"));
+    }
+
+    // A model outside the allowlist still closes the session.
+    socket
+        .send(Message::Text(
+            json!({"type": "response.create", "model": "other"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let reply = socket.next().await.unwrap().unwrap();
+    assert!(matches!(reply, Message::Close(Some(frame)) if frame.code == CloseCode::Policy));
+}
+
 #[derive(Clone)]
 struct EtagMock {
     counter: Counter,

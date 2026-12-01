@@ -11,7 +11,7 @@ use thiserror::Error;
 const DEFAULT_SERVER: &str = "127.0.0.1:8080";
 pub const LB_TYPE: &str = "lb";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
@@ -110,7 +110,7 @@ pub enum ProviderConfig {
 }
 
 /// A real upstream that requests can be sent to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UpstreamConfig {
     /// Protocol spoken to the upstream. Never [`Protocol::Lb`]-like.
     pub protocol: Protocol,
@@ -196,6 +196,12 @@ pub enum ConfigError {
     InvalidProviderName(String),
     #[error("server apikey cannot be empty")]
     EmptyServerApiKey,
+    #[error("provider `{0}` has an empty apikey")]
+    EmptyProviderApiKey(String),
+    #[error("provider `{0}` has an empty baseurl")]
+    InvalidBaseUrl(String),
+    #[error("unterminated environment variable reference in config value")]
+    UnterminatedEnvVar,
     #[error("lb provider `{0}` requires at least one member")]
     EmptyLbMembers(String),
     #[error("lb provider `{lb}` lists member `{member}` more than once")]
@@ -384,8 +390,11 @@ impl Config {
         for name in self.providers.keys() {
             validate_provider_name(name)?;
         }
+        // `codex` is only a legal default when the codex provider may be
+        // injected; otherwise every request would fail to resolve a provider.
+        let codex_default = self.default == "codex" && self.injects.codex;
         if !(self.providers.is_empty() && self.default.is_empty())
-            && self.default != "codex"
+            && !codex_default
             && !self.providers.contains_key(&self.default)
         {
             return Err(ConfigError::DefaultProviderNotFound(self.default.clone()));
@@ -468,7 +477,7 @@ impl ProviderConfig {
         providers: &BTreeMap<String, ProviderConfig>,
     ) -> Result<(), ConfigError> {
         match self {
-            Self::Upstream(_) => {}
+            Self::Upstream(upstream) => upstream.validate(name)?,
             Self::Lb(lb) => {
                 if lb.members.is_empty() {
                     return Err(ConfigError::EmptyLbMembers(name.to_string()));
@@ -508,7 +517,58 @@ impl ProviderConfig {
     }
 }
 
+/// Placeholder for credentials in `Debug` output.
+const REDACTED: &str = "<redacted>";
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Config")
+            .field("instance_id", &self.instance_id)
+            .field("server", &self.server)
+            .field("access_log", &self.access_log)
+            .field("usage_db", &self.usage_db)
+            .field("injects", &self.injects)
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .field("default", &self.default)
+            .field("providers", &self.providers)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for UpstreamConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UpstreamConfig")
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .field("models", &self.models)
+            .field("instance_id", &self.instance_id)
+            .finish()
+    }
+}
+
 impl UpstreamConfig {
+    fn validate(&self, name: &str) -> Result<(), ConfigError> {
+        // The exact URL shape is up to the upstream (the CLI accepts unusual
+        // ones so they can be inspected and redacted); only an empty address is
+        // certainly unusable.
+        if self.base_url.trim().is_empty() {
+            return Err(ConfigError::InvalidBaseUrl(name.to_string()));
+        }
+        if let Some(key) = self.api_key.as_deref() {
+            if key.trim().is_empty() {
+                return Err(ConfigError::EmptyProviderApiKey(name.to_string()));
+            }
+            // Surface a malformed `${VAR` reference now instead of sending the
+            // literal text upstream as if it were a credential. An unset
+            // variable is not an error here: it may be provided at serve time.
+            expand_env(key.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn allows_model(&self, model: &str) -> bool {
         self.models.is_empty() || self.models.iter().any(|allowed| allowed == model)
     }
@@ -586,6 +646,7 @@ impl FromStr for Provider {
             "openai-chat" | "chat" => Ok(Self::OpenAiChat),
             "openai-responses" | "responses" => Ok(Self::OpenAiResponses),
             "anthropic" | "messages" => Ok(Self::Anthropic),
+            "gemini" => Ok(Self::Gemini),
             "llmapi" => Ok(Self::Llmapi),
             LB_TYPE => Ok(Self::Lb),
             other => Err(ConfigError::UnknownProviderType(other.to_string())),
@@ -770,8 +831,7 @@ fn expand_env(value: String) -> Result<String, ConfigError> {
         output.push_str(&rest[..start]);
         let after_start = &rest[start + 2..];
         let Some(end) = after_start.find('}') else {
-            output.push_str(&rest[start..]);
-            return Ok(output);
+            return Err(ConfigError::UnterminatedEnvVar);
         };
         let name = &after_start[..end];
         let replacement = env::var(name).map_err(|source| ConfigError::EnvVar {
@@ -909,6 +969,37 @@ providers:
         assert_eq!(saved.default, "codex");
         assert!(saved.providers.is_empty());
         assert!(saved.with_codex(true).provider(None).is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_baseurl_and_apikey_and_unterminated_env() {
+        let empty_baseurl =
+            "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: \"  \"\n    apikey: sk-a\n";
+        assert!(matches!(
+            Config::parse(Path::new("config.yaml"), empty_baseurl),
+            Err(ConfigError::InvalidBaseUrl(name)) if name == "a"
+        ));
+
+        let empty_key = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: \"\"\n";
+        assert!(matches!(
+            Config::parse(Path::new("config.yaml"), empty_key),
+            Err(ConfigError::EmptyProviderApiKey(name)) if name == "a"
+        ));
+
+        let unterminated = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: \"${SECRET\"\n";
+        assert!(matches!(
+            Config::parse(Path::new("config.yaml"), unterminated),
+            Err(ConfigError::UnterminatedEnvVar)
+        ));
+    }
+
+    #[test]
+    fn debug_output_redacts_credentials() {
+        let config = Config::parse(Path::new("config.yaml"), CONFIG_YAML).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("sk-xxxxxxx"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("https://xxxxxxx"), "{debug}");
     }
 
     #[test]
@@ -1243,6 +1334,23 @@ providers:
             })
             .unwrap();
         assert!(matches!(error, ConfigError::DefaultProviderNotFound(_)));
+    }
+
+    #[test]
+    fn rejects_a_codex_default_when_codex_injection_is_off() {
+        let body = serde_yaml::from_str::<Config>(CONFIG_YAML)
+            .map(|mut config| {
+                config.default = "codex".into();
+                config.injects.codex = false;
+                config.validate().unwrap_err()
+            })
+            .unwrap();
+        assert!(matches!(body, ConfigError::DefaultProviderNotFound(_)));
+
+        let mut allowed = serde_yaml::from_str::<Config>(CONFIG_YAML).unwrap();
+        allowed.default = "codex".into();
+        allowed.injects.codex = true;
+        allowed.validate().unwrap();
     }
 
     #[test]
