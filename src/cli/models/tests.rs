@@ -14,7 +14,7 @@ async fn fetch_models_reads_catalog_and_applies_allow_list() {
     ))
     .await;
     let mut config = upstream_config(Protocol::OpenAiChat, upstream, None);
-    let client = probe_client(config.protocol).unwrap();
+    let client = probe_client().unwrap();
     let models = fetch_models(&client, &config, None, Duration::from_secs(5))
         .await
         .unwrap();
@@ -25,57 +25,6 @@ async fn fetch_models_reads_catalog_and_applies_allow_list() {
         .await
         .unwrap();
     assert_eq!(models, vec!["beta"]);
-}
-
-#[tokio::test]
-async fn fetch_models_converts_gemini_catalog() {
-    let upstream = spawn_upstream(Router::new().route(
-        "/models",
-        get(|| async {
-            Json(json!({"models": [
-                {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
-                {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]}
-            ]}))
-        }),
-    ))
-    .await;
-    let config = upstream_config(Protocol::Gemini, upstream, None);
-    let client = probe_client(Protocol::Gemini).unwrap();
-    let models = fetch_models(&client, &config, None, Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(models, vec!["gemini-2.5-flash"]);
-}
-
-#[tokio::test]
-async fn fetch_models_follows_gemini_pagination() {
-    use axum::extract::Query;
-    use std::collections::HashMap;
-
-    let upstream = spawn_upstream(Router::new().route(
-        "/models",
-        get(|Query(params): Query<HashMap<String, String>>| async move {
-            if params.get("pageToken").map(String::as_str) == Some("next+token") {
-                Json(json!({"models": [
-                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]}
-                ]}))
-            } else {
-                Json(json!({
-                    "models": [
-                        {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}
-                    ],
-                    "nextPageToken": "next+token"
-                }))
-            }
-        }),
-    ))
-    .await;
-    let config = upstream_config(Protocol::Gemini, upstream, None);
-    let client = probe_client(Protocol::Gemini).unwrap();
-    let models = fetch_models(&client, &config, None, Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert_eq!(models, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
 }
 
 #[tokio::test]

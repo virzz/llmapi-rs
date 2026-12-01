@@ -1,5 +1,4 @@
 pub mod anthropic;
-pub mod gemini;
 pub mod openai_chat;
 pub mod openai_responses;
 
@@ -485,24 +484,8 @@ pub(super) fn message_extensions_for(message: &LLMMessage, target: LLMProtocol) 
 }
 
 pub(super) fn add_tool_call_extra_content(call: &mut Value, content: &LLMContent) {
-    match content.source {
-        Some(LLMProtocol::Gemini) => {
-            if let Some(signature) = content
-                .metadata
-                .get("thoughtSignature")
-                .and_then(Value::as_str)
-            {
-                call["extra_content"] = json!({"google": {"thought_signature": signature}});
-            }
-        }
-        Some(
-            LLMProtocol::OpenAiChat | LLMProtocol::OpenAiResponses | LLMProtocol::AnthropicMessages,
-        ) => {
-            if let Some(extra) = content.metadata.get("extra_content") {
-                call["extra_content"] = extra.clone();
-            }
-        }
-        _ => {}
+    if let Some(extra) = content.metadata.get("extra_content") {
+        call["extra_content"] = extra.clone();
     }
 }
 

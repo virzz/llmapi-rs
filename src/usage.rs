@@ -222,7 +222,6 @@ impl Store {
                 id: uuid::Uuid::new_v4().to_string(),
                 counts: [None; 6],
             },
-            interaction: false,
             recorded: false,
         }
     }
@@ -320,7 +319,6 @@ impl Database {
 struct Record {
     store: Arc<Store>,
     snapshot: Snapshot,
-    interaction: bool,
     /// Set once the snapshot is queued, so a final flush cannot record it twice.
     recorded: bool,
 }
@@ -332,9 +330,6 @@ impl Record {
             Some("response.completed" | "response.incomplete" | "response.failed") => {
                 &frame["response"]
             }
-            Some("interaction.created" | "interaction.completed" | "interaction.status_update") => {
-                &frame["interaction"]
-            }
             _ => frame,
         };
         if let Some(model) = payload["model"]
@@ -342,16 +337,6 @@ impl Record {
             .or(payload["modelVersion"].as_str())
         {
             self.snapshot.model = Some(model.to_owned());
-        }
-        if self.interaction {
-            if let Some(id) = payload["id"].as_str() {
-                self.snapshot.id = format!(
-                    "interaction:{}",
-                    serde_json::json!([self.snapshot.provider, id])
-                );
-            } else if !self.snapshot.id.starts_with("interaction:") {
-                return;
-            }
         }
         let Some(usage) = payload
             .get("usage")
@@ -456,16 +441,7 @@ pub(crate) fn observe(
     request: &[u8],
     upstream: reqwest::Response,
 ) -> reqwest::Response {
-    observe_response(store, provider, request, upstream, false)
-}
-
-pub(crate) fn observe_interaction(
-    store: &Option<Arc<Store>>,
-    provider: &str,
-    request: &[u8],
-    upstream: reqwest::Response,
-) -> reqwest::Response {
-    observe_response(store, provider, request, upstream, true)
+    observe_response(store, provider, request, upstream)
 }
 
 fn observe_response(
@@ -473,7 +449,6 @@ fn observe_response(
     provider: &str,
     request: &[u8],
     upstream: reqwest::Response,
-    interaction: bool,
 ) -> reqwest::Response {
     let Some(store) = store else { return upstream };
     if !upstream.status().is_success() {
@@ -487,7 +462,6 @@ fn observe_response(
         .ok()
         .map(|r| r.model);
     let mut record = store.record(provider, model);
-    record.interaction = interaction;
     let provider = provider.to_owned();
     let sse = upstream
         .headers()
@@ -561,52 +535,6 @@ fn observe_response(
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[tokio::test]
-    async fn interactions_merge_polls_and_resumed_streams_without_regression() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::new(dir.path().join("usage.db")));
-        for (provider, tokens) in [("gemini", 12), ("gemini", 12), ("gemini", 3), ("other", 4)] {
-            let body =
-                json!({"id":"interaction_1","model":"gemini","usage":{"total_tokens":tokens}});
-            let upstream = Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body.to_string())
-                .unwrap()
-                .into();
-            observe_interaction(&Some(store.clone()), provider, b"{}", upstream)
-                .text()
-                .await
-                .unwrap();
-        }
-        let event = json!({"event_type":"interaction.completed","interaction":{"id":"interaction_1","usage":{"total_tokens":15}}});
-        let upstream = Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(format!("data: {event}\n\n"))
-            .unwrap()
-            .into();
-        observe_interaction(&Some(store.clone()), "gemini", b"{}", upstream)
-            .text()
-            .await
-            .unwrap();
-        store.flush().await;
-        let connection = store.database.connection().await.unwrap().lock().await;
-        let mut rows = connection
-            .query(
-                "SELECT provider,total_tokens FROM token_usage ORDER BY provider",
-                (),
-            )
-            .await
-            .unwrap();
-        let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<String>(0).unwrap(), "gemini");
-        assert_eq!(row.get::<i64>(1).unwrap(), 15);
-        assert_eq!(
-            rows.next().await.unwrap().unwrap().get::<i64>(1).unwrap(),
-            4
-        );
-        assert!(rows.next().await.unwrap().is_none());
-    }
 
     #[tokio::test]
     async fn locked_writer_does_not_delay_forwarding() {

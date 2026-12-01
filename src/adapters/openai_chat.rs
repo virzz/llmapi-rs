@@ -534,9 +534,6 @@ impl OpenAiChatAdapter {
                     state.open_content.insert(target_index);
                     if let LLMContentKind::ToolCall { id, name, .. } = &content.kind {
                         let mut call = json!({"index": target_index, "id": id, "type": "function", "function": {"name": name, "arguments": ""}});
-                        if id.is_none() && content.source == Some(LLMProtocol::Gemini) {
-                            call["id"] = json!(format!("call_{}", uuid::Uuid::new_v4()));
-                        }
                         super::add_tool_call_extra_content(&mut call, content);
                         output.push(chunk(state, json!({"tool_calls": [call]}), None, None));
                     }
@@ -912,9 +909,9 @@ fn chat_message_to_value(message: &LLMMessage) -> Result<Value, AdapterError> {
     if !reasoning.is_empty() {
         value.insert("reasoning_content".into(), json!(reasoning));
     }
-    // Reasoning signatures (Gemini `thoughtSignature`, Anthropic thinking
-    // signatures) must travel back with the reasoning text, otherwise the
-    // upstream rejects the continued turn as unsigned.
+    // Reasoning signatures (Anthropic thinking signatures) must travel back
+    // with the reasoning text, otherwise the upstream rejects the continued
+    // turn as unsigned.
     if let Some(signature) = message
         .content
         .iter()

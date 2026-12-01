@@ -74,7 +74,7 @@ pub(crate) enum Command {
 pub(crate) struct AddArgs {
     /// Provider name used in HTTP route prefixes
     name: String,
-    /// Provider type: openai-chat|chat, openai-responses|responses, anthropic|messages, gemini, llmapi, lb
+    /// Provider type: openai-chat|chat, openai-responses|responses, anthropic|messages, llmapi, lb
     #[arg(long = "type")]
     provider_type: Provider,
     /// Upstream API base URL (required unless --members is used)

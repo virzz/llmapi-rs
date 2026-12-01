@@ -40,7 +40,7 @@ llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <EN
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
 llmapi models [provider | --all | -a] [--timeout <seconds>] # 别名 m
 llmapi completion [bash|elvish|fish|powershell|zsh] # 别名: comp
-llmapi add <name> --type <chat|responses|messages|gemini|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # 别名 a
+llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # 别名 a
 llmapi add <name> --type lb --members <provider,provider>
 llmapi rm <name>
 llmapi set default <provider>
@@ -53,7 +53,7 @@ llmapi daemon start|stop|restart|status|uninstall|remove
 
 `check` 在不启动服务的情况下探测 provider。使用参数指定的 provider；省略参数时使用配置的默认 provider。不带 `--model` 时请求 `GET /models` 并报告模型数量；带 `--model` 时改为发送一个最小补全请求。命令会输出 provider、状态、延迟和简短响应摘要，并在传输错误或非 2xx 响应时以非零状态退出。`--timeout` 默认 30 秒，是本次命令的总时间预算。对负载均衡 provider，`check` 从首成员开始按配置顺序探测，输出最终响应的成员和尝试次数，并使用与请求路由相同的失败分类。
 
-`models`（别名 `m`）在不启动服务的情况下列出 provider 当前暴露的模型 ID。使用参数指定的 provider；省略参数时使用配置的默认 provider，`--all` 或 `-a` 列出所有 provider。命令请求 `GET /models`，将 Gemini 目录转换为通用格式（自动跟随 `nextPageToken` 分页），并应用 provider 配置的 `models` 允许列表；按 provider 分组输出，每个 provider 一个标题段，模型单独成列。遇到失败时以非零状态退出。对负载均衡 provider，`models` 从首成员开始按配置顺序尝试并取第一个成功的成员目录，成员共享该 provider 的时间预算。`--timeout` 默认 30 秒，是每个 provider 的时间预算。
+`models`（别名 `m`）在不启动服务的情况下列出 provider 当前暴露的模型 ID。使用参数指定的 provider；省略参数时使用配置的默认 provider，`--all` 或 `-a` 列出所有 provider。命令请求 `GET /models`，并应用 provider 配置的 `models` 允许列表；按 provider 分组输出，每个 provider 一个标题段，模型单独成列。遇到失败时以非零状态退出。对负载均衡 provider，`models` 从首成员开始按配置顺序尝试并取第一个成功的成员目录，成员共享该 provider 的时间预算。`--timeout` 默认 30 秒，是每个 provider 的时间预算。
 
 `completion` 将 shell 补全脚本写入 stdout。未指定 shell 参数时使用检测到的当前 shell，否则使用 Bash。
 
@@ -129,7 +129,7 @@ instance_id = "上游 /health 返回的 instance_id" # 可预填；首次连通�
 
 `usage` 显示当前 UTC 日期范围和 provider 筛选，按 provider / model 分组并追加合计行。Token 使用十进制 `K / M / B / T` 缩写，最多保留两位小数（例如 `12.35K`、`1.2M`）；请求数使用千分位分隔。完全未上报的缓存和推理列隐藏，已上报的零值保留。`-` 表示未上报，合计只汇总已上报数值，不推算缺失的 total，也不把缓存或推理计数再次加到 total。
 
-用量快照通过容量为 1024 的后台队列异步写入。队列满或数据库写入失败时会记录警告并丢弃该快照；进程退出时尚未写入的快照可能丢失。Interactions 的创建、轮询和续读按 provider 与 interaction ID 去重，累计计数只向上更新。
+用量快照通过容量为 1024 的后台队列异步写入。队列满或数据库写入失败时会记录警告并丢弃该快照；进程退出时尚未写入的快照可能丢失。
 
 ```toml
 usage_db = false
@@ -139,39 +139,9 @@ usage_db = false
 
 ```sh
 llmapi usage
-llmapi usage --name gemini --date 2026-11-24
+llmapi usage --name deepseek --date 2026-11-24
 llmapi usage --date-range 2026-11-01 2026-11-24
 ```
-
-## Gemini 上游
-
-协议转换不支持的非默认参数（例如 Chat `n: 2`、`seed`、`logprobs: true`）返回 `400`。Chat `reasoning_effort`、Responses `reasoning` 和 Messages `thinking` / `output_config.effort` 暂不转换为 Gemini 思考设置；提供非空设置时返回 `400`。省略这些设置时使用模型默认值。原生 Interactions 请求不受此转换限制。
-
-启用工具时，Chat / Responses 的 `parallel_tool_calls: false` 和 Messages 的 `disable_parallel_tool_use: true` 会返回 `400`，因为 Gemini 无法保证每轮最多调用一次。在 Chat 流式响应中，仅当 `stream_options.include_usage: true` 时才会在 `[DONE]` 前返回上游提供的用量。
-
-工具调用中的 Gemini `thoughtSignature` 通过 Chat、Responses 和 Messages 输出项上的 `extra_content.google.thought_signature` 往返传递。客户端回传工具调用历史时需保留该扩展字段。
-
-```toml
-[providers.gemini]
-type = "gemini"
-baseurl = "https://generativelanguage.googleapis.com/v1"
-apikey = "${GEMINI_API_KEY}"
-```
-
-通过 `/gemini/v1/chat/completions`、`/gemini/v1/responses` 或 `/gemini/v1/messages` 使用 Gemini 模型，例如 `gemini-2.5-flash`。代理按请求的 `stream` 字段调用 Google 的 `generateContent` 或 `streamGenerateContent`。模型列表可通过 `/gemini/v1/models` 获取，也可用 `llmapi check gemini --model gemini-2.5-flash` 探测生成接口。
-
-`GET /gemini/v1/models` 将 Gemini 模型列表转换为 OpenAI 或 Codex 格式，保留模型名称、token 限制和 `nextPageToken`。使用 `pageSize` 与 `pageToken` 翻页。
-
-Interactions API 使用同一个 Gemini provider。请求体、上游响应和 SSE 事件按原格式转发。后续操作应使用创建交互时的 provider。
-
-| 方法 | 路由 | 操作 |
-| --- | --- | --- |
-| POST | `/gemini/v1/interactions` | 创建 |
-| GET | `/gemini/v1/interactions/{id}` | 读取或续读 SSE |
-| POST | `/gemini/v1/interactions/{id}/cancel` | 取消 |
-| DELETE | `/gemini/v1/interactions/{id}` | 删除 |
-
-默认 provider 为 Gemini 时可以省略 `/gemini` 前缀。上游 API 版本由 `baseurl` 决定。
 
 ## llmapi 中继
 

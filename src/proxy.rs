@@ -13,18 +13,15 @@ use tracing::{debug, error, info, warn};
 use super::{
     adapters::{
         AdapterError, RequestAdapter, ResponseAdapter, SseDecoder, SseEvent, StreamAdapter,
-        StreamState, anthropic::AnthropicAdapter, gemini::GeminiAdapter,
-        openai_chat::OpenAiChatAdapter, openai_responses::OpenAiResponsesAdapter,
+        StreamState, anthropic::AnthropicAdapter, openai_chat::OpenAiChatAdapter,
+        openai_responses::OpenAiResponsesAdapter,
     },
     auth, codex,
     config::{Protocol, ProviderConfig, UpstreamConfig},
     lb,
-    model::{LLMFinishReason, LLMRequest, LLMResponse, LLMStreamEvent},
+    model::{LLMRequest, LLMResponse},
     models,
-    protocol::{
-        InputFormat, InteractionsEndpoint, UpstreamFormat, detect_route, interactions_endpoint,
-        is_transparent, upstream_for_input,
-    },
+    protocol::{InputFormat, UpstreamFormat, detect_route, is_transparent, upstream_for_input},
     redact,
     server::AppState,
 };
@@ -42,7 +39,6 @@ const RESPONSE_MODE_HEADER: &str = "x-llmapi-response-mode";
 /// How an upstream response becomes a client response.
 enum ResponseMode {
     Models {
-        protocol: Protocol,
         codex_client: bool,
         allow_etag: bool,
         models: Vec<String>,
@@ -54,7 +50,6 @@ enum ResponseMode {
     Converted {
         input: InputFormat,
         upstream: UpstreamFormat,
-        gemini_chat_usage: Option<bool>,
     },
     Codex {
         input: InputFormat,
@@ -198,7 +193,7 @@ pub async fn handle_with_websocket(
     } else {
         Method::POST
     };
-    if route.input != InputFormat::GeminiInteractions && method != expected_method {
+    if method != expected_method {
         return protocol_error_response(
             &route.input,
             StatusCode::METHOD_NOT_ALLOWED,
@@ -222,27 +217,6 @@ pub async fn handle_with_websocket(
         }
     };
     let input = route.input;
-
-    if input == InputFormat::GeminiInteractions {
-        let path = route
-            .provider
-            .as_deref()
-            .map_or(request_path.as_str(), |provider| {
-                &request_path[provider.len() + 1..]
-            });
-        let (path, endpoint) =
-            interactions_endpoint(path).expect("interactions route contains a validated endpoint");
-        return proxy_interactions(
-            &state,
-            &provider_name,
-            &provider,
-            headers,
-            request,
-            path,
-            endpoint,
-        )
-        .await;
-    }
 
     if input == InputFormat::Models {
         let codex_client = models::is_codex_client(&headers, query.as_deref());
@@ -393,115 +367,6 @@ pub async fn handle_with_websocket(
     let upstream_response =
         crate::usage::observe(&state.usage, &provider_name, &body, upstream_response);
     build_response(plan.mode, upstream_response).await
-}
-
-async fn proxy_interactions(
-    state: &AppState,
-    provider_name: &str,
-    provider: &ProviderConfig,
-    client_headers: HeaderMap,
-    request: axum::http::Request<Body>,
-    path: &str,
-    endpoint: InteractionsEndpoint,
-) -> Response<Body> {
-    let input = InputFormat::GeminiInteractions;
-    let (allow, supported) = match endpoint {
-        InteractionsEndpoint::Create | InteractionsEndpoint::Cancel => {
-            ("POST", request.method() == Method::POST)
-        }
-        InteractionsEndpoint::Item => (
-            "GET, DELETE",
-            matches!(*request.method(), Method::GET | Method::DELETE),
-        ),
-    };
-    if !supported {
-        let mut response = protocol_error_response(
-            &input,
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method is not supported for this Interaction endpoint",
-            "invalid_request_error",
-        );
-        response
-            .headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static(allow));
-        return response;
-    }
-    // Stateful requests must use the same upstream and credentials throughout their lifecycle.
-    let Some(upstream) = provider
-        .as_upstream()
-        .filter(|upstream| upstream.protocol == Protocol::Gemini)
-    else {
-        return protocol_error_response(
-            &input,
-            StatusCode::BAD_REQUEST,
-            "Interactions requires a concrete gemini provider",
-            "invalid_request_error",
-        );
-    };
-    let (parts, body) = request.into_parts();
-    let body = match to_bytes(body, MAX_JSON_BODY_BYTES).await {
-        Ok(body) => body,
-        Err(err) => {
-            return protocol_error_response(
-                &input,
-                StatusCode::BAD_REQUEST,
-                &err.to_string(),
-                "invalid_request_error",
-            );
-        }
-    };
-    if endpoint == InteractionsEndpoint::Create
-        && let Err(err) = check_request_model(upstream, &body)
-    {
-        return protocol_error_response(
-            &input,
-            StatusCode::BAD_REQUEST,
-            err.message(),
-            "invalid_request_error",
-        );
-    }
-    let api_key = match upstream.api_key() {
-        Ok(api_key) => api_key,
-        Err(err) => {
-            return protocol_error_response(
-                &input,
-                StatusCode::BAD_GATEWAY,
-                &err.to_string(),
-                "api_error",
-            );
-        }
-    };
-    let query = parts.uri.query();
-    let plan = RequestPlan {
-        protocol: upstream.protocol,
-        method: parts.method,
-        url: upstream_url(&upstream.base_url, path, query),
-        query: query.map(ToString::to_string),
-        api_key,
-        client_headers,
-        derived_headers: HeaderMap::new(),
-        body,
-        mode: ResponseMode::Raw,
-        conditional: false,
-        follow_redirects: false,
-    };
-    match send_plan(state, provider_name, &plan, None).await {
-        Ok(upstream_response) => {
-            let response = if endpoint == InteractionsEndpoint::Create || plan.method == Method::GET
-            {
-                crate::usage::observe_interaction(
-                    &state.usage,
-                    provider_name,
-                    &plan.body,
-                    upstream_response,
-                )
-            } else {
-                upstream_response
-            };
-            build_response(plan.mode, response).await
-        }
-        Err(err) => send_error_response(&input, err, None),
-    }
 }
 
 fn send_error_response(
@@ -837,12 +702,11 @@ fn tungstenite_to_axum(message: tokio_tungstenite::tungstenite::Message) -> Opti
 
 async fn models_response(
     upstream: reqwest::Response,
-    protocol: Protocol,
     codex_client: bool,
     allow_etag: bool,
     models: &[String],
 ) -> Response<Body> {
-    let mut response = models_response_inner(upstream, protocol, codex_client, models).await;
+    let mut response = models_response_inner(upstream, codex_client, models).await;
     if !allow_etag {
         // The upstream validator does not describe this catalog.
         response.headers_mut().remove(header::ETAG);
@@ -852,7 +716,6 @@ async fn models_response(
 
 async fn models_response_inner(
     upstream: reqwest::Response,
-    protocol: Protocol,
     codex_client: bool,
     allowed_models: &[String],
 ) -> Response<Body> {
@@ -894,7 +757,7 @@ async fn models_response_inner(
     };
     let native = value.get(desired_key).and_then(Value::as_array).is_some()
         && value.get(other_key).is_none();
-    if protocol != Protocol::Gemini && native && allowed_models.is_empty() {
+    if native && allowed_models.is_empty() {
         let mut response = response(status, body, "application/json");
         copy_response_metadata_headers(&headers, response.headers_mut());
         if let Some(etag) = headers.get(header::ETAG) {
@@ -904,19 +767,6 @@ async fn models_response_inner(
             .headers_mut()
             .append(header::VARY, HeaderValue::from_static("User-Agent"));
         return response;
-    }
-    if protocol == Protocol::Gemini {
-        value = match models::from_gemini_catalog(value) {
-            Ok(value) => value,
-            Err(err) => {
-                return protocol_error_response(
-                    &InputFormat::Models,
-                    StatusCode::BAD_GATEWAY,
-                    err,
-                    "api_error",
-                );
-            }
-        };
     }
     if !allowed_models.is_empty() {
         models::restrict_catalog(&mut value, allowed_models);
@@ -953,8 +803,7 @@ fn plan_models(
     allow_etag: bool,
     follow_redirects: bool,
 ) -> RequestPlan {
-    let allow_etag =
-        allow_etag && upstream.models.is_empty() && upstream.protocol != Protocol::Gemini;
+    let allow_etag = allow_etag && upstream.models.is_empty();
     let mut url = upstream_url(&upstream.base_url, "/models", query);
     if upstream.protocol == Protocol::Codex && !has_client_version(query) {
         url.push(if url.contains('?') { '&' } else { '?' });
@@ -971,7 +820,6 @@ fn plan_models(
         derived_headers: HeaderMap::new(),
         body: Bytes::new(),
         mode: ResponseMode::Models {
-            protocol: upstream.protocol,
             codex_client,
             allow_etag,
             models: upstream.models.clone(),
@@ -1015,7 +863,7 @@ fn plan_generate(
         follow_redirects,
     } = request;
     let (upstream_format, path) = upstream_for_input(upstream.protocol, input);
-    let mut url = upstream_url(&upstream.base_url, path, query);
+    let url = upstream_url(&upstream.base_url, path, query);
     let make =
         |url: String, body: Bytes, derived_headers: HeaderMap, mode: ResponseMode| RequestPlan {
             protocol: upstream.protocol,
@@ -1056,13 +904,6 @@ fn plan_generate(
     };
     let is_codex = upstream.protocol == Protocol::Codex;
     let client_stream = input_json["stream"].as_bool().unwrap_or(false);
-    let gemini_chat_usage = (input == InputFormat::OpenAiChat
-        && upstream_format == UpstreamFormat::Gemini)
-        .then(|| {
-            input_json["stream_options"]["include_usage"]
-                .as_bool()
-                .unwrap_or(false)
-        });
     let mut upstream_json = if is_codex && input == InputFormat::OpenAiResponses {
         input_json
     } else {
@@ -1086,22 +927,6 @@ fn plan_generate(
             tools = llm_request.tools.len(),
             "normalized LLM request"
         );
-        if upstream_format == UpstreamFormat::Gemini {
-            url = gemini_generate_url(
-                &upstream.base_url,
-                &llm_request.model,
-                llm_request.stream,
-                query,
-            )
-            .map_err(|err| {
-                Box::new(protocol_error_response(
-                    &input,
-                    StatusCode::BAD_REQUEST,
-                    &err.to_string(),
-                    "invalid_request_error",
-                ))
-            })?;
-        }
         match llm_to_upstream(upstream_format, &llm_request) {
             Ok(value) => value,
             Err(err) => {
@@ -1153,7 +978,6 @@ fn plan_generate(
         ResponseMode::Converted {
             input,
             upstream: upstream_format,
-            gemini_chat_usage,
         }
     };
     Ok(make(
@@ -1196,12 +1020,10 @@ async fn send_plan(
     {
         headers.insert(header::IF_NONE_MATCH, etag.clone());
     }
-    let client = if !plan.follow_redirects {
-        &state.lb_client
-    } else if plan.protocol == Protocol::Gemini {
-        &state.gemini_client
-    } else {
+    let client = if plan.follow_redirects {
         &state.client
+    } else {
+        &state.lb_client
     };
     let send = |url: String| {
         client
@@ -1261,17 +1083,15 @@ async fn send_plan(
 async fn build_response(mode: ResponseMode, upstream: reqwest::Response) -> Response<Body> {
     match mode {
         ResponseMode::Models {
-            protocol,
             codex_client,
             allow_etag,
             models,
-        } => models_response(upstream, protocol, codex_client, allow_etag, &models).await,
+        } => models_response(upstream, codex_client, allow_etag, &models).await,
         ResponseMode::Raw | ResponseMode::RawUpstream => raw_upstream_response(upstream),
         ResponseMode::Converted {
             input,
             upstream: format,
-            gemini_chat_usage,
-        } => convert_response_back(upstream, &input, format, gemini_chat_usage).await,
+        } => convert_response_back(upstream, &input, format).await,
         ResponseMode::Codex { input, stream } => codex_response(upstream, &input, stream).await,
     }
 }
@@ -1464,7 +1284,7 @@ async fn codex_response(
         return if *input == InputFormat::OpenAiResponses {
             raw_upstream_response(upstream)
         } else {
-            converted_sse_response(upstream, *input, UpstreamFormat::OpenAiResponses, None)
+            converted_sse_response(upstream, *input, UpstreamFormat::OpenAiResponses)
         };
     }
     let headers = upstream.headers().clone();
@@ -1541,9 +1361,7 @@ fn input_to_llm(input: &InputFormat, value: Value) -> Result<LLMRequest, Adapter
         InputFormat::OpenAiChat => OpenAiChatAdapter::to_llm_request(value),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::to_llm_request(value),
         InputFormat::AnthropicMessages => AnthropicAdapter::to_llm_request(value),
-        InputFormat::Models | InputFormat::GeminiInteractions => {
-            unreachable!("native requests are forwarded before conversion")
-        }
+        InputFormat::Models => unreachable!("native requests are forwarded before conversion"),
     }
 }
 
@@ -1552,43 +1370,7 @@ fn llm_to_upstream(upstream: UpstreamFormat, request: &LLMRequest) -> Result<Val
         UpstreamFormat::OpenAiChat => OpenAiChatAdapter::from_llm_request(request),
         UpstreamFormat::OpenAiResponses => OpenAiResponsesAdapter::from_llm_request(request),
         UpstreamFormat::AnthropicMessages => AnthropicAdapter::from_llm_request(request),
-        UpstreamFormat::Gemini => GeminiAdapter::from_llm_request(request),
     }
-}
-
-pub(crate) fn gemini_generate_url(
-    base_url: &str,
-    model: &str,
-    stream: bool,
-    query: Option<&str>,
-) -> Result<String, AdapterError> {
-    let model = model.strip_prefix("models/").unwrap_or(model);
-    if model.is_empty()
-        || !model
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    {
-        return Err(AdapterError::InvalidField("model"));
-    }
-    if !stream {
-        return Ok(upstream_url(
-            base_url,
-            &format!("/models/{model}:generateContent"),
-            query,
-        ));
-    }
-    let mut stream_query = url::form_urlencoded::Serializer::new(String::new());
-    if let Some(query) = query {
-        stream_query.extend_pairs(
-            url::form_urlencoded::parse(query.as_bytes()).filter(|(key, _)| key != "alt"),
-        );
-    }
-    stream_query.append_pair("alt", "sse");
-    Ok(upstream_url(
-        base_url,
-        &format!("/models/{model}:streamGenerateContent"),
-        Some(&stream_query.finish()),
-    ))
 }
 
 pub(crate) fn upstream_url(base_url: &str, path: &str, query: Option<&str>) -> String {
@@ -1636,7 +1418,6 @@ async fn convert_response_back(
     upstream_response: reqwest::Response,
     input: &InputFormat,
     upstream: UpstreamFormat,
-    gemini_chat_usage: Option<bool>,
 ) -> Response<Body> {
     let status = upstream_response.status();
     let content_type = upstream_response
@@ -1651,7 +1432,7 @@ async fn convert_response_back(
     }
 
     if content_type.contains("text/event-stream") {
-        return converted_sse_response(upstream_response, *input, upstream, gemini_chat_usage);
+        return converted_sse_response(upstream_response, *input, upstream);
     }
 
     let body = match read_upstream_body(upstream_response, MAX_JSON_BODY_BYTES).await {
@@ -1820,9 +1601,6 @@ fn protocol_error_response(
     error_type: &str,
 ) -> Response<Body> {
     let value = match input {
-        InputFormat::GeminiInteractions => json!({
-            "error": {"code": status.as_u16(), "message": message}
-        }),
         InputFormat::AnthropicMessages => json!({
             "type": "error",
             "error": {"type": error_type, "message": message}
@@ -1881,7 +1659,6 @@ fn upstream_to_llm(upstream: UpstreamFormat, value: Value) -> Result<LLMResponse
         UpstreamFormat::OpenAiChat => OpenAiChatAdapter::to_llm_response(value),
         UpstreamFormat::OpenAiResponses => OpenAiResponsesAdapter::to_llm_response(value),
         UpstreamFormat::AnthropicMessages => AnthropicAdapter::to_llm_response(value),
-        UpstreamFormat::Gemini => GeminiAdapter::to_llm_response(value),
     }
 }
 
@@ -1890,9 +1667,7 @@ fn llm_to_input(input: &InputFormat, response: &LLMResponse) -> Result<Value, Ad
         InputFormat::OpenAiChat => OpenAiChatAdapter::from_llm_response(response),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::from_llm_response(response),
         InputFormat::AnthropicMessages => AnthropicAdapter::from_llm_response(response),
-        InputFormat::Models | InputFormat::GeminiInteractions => {
-            unreachable!("native responses are forwarded before conversion")
-        }
+        InputFormat::Models => unreachable!("native responses are forwarded before conversion"),
     }
 }
 
@@ -1905,7 +1680,6 @@ fn parse_stream_event(
         UpstreamFormat::OpenAiChat => OpenAiChatAdapter::parse_stream_event(event, state),
         UpstreamFormat::OpenAiResponses => OpenAiResponsesAdapter::parse_stream_event(event, state),
         UpstreamFormat::AnthropicMessages => AnthropicAdapter::parse_stream_event(event, state),
-        UpstreamFormat::Gemini => GeminiAdapter::parse_stream_event(event, state),
     }
 }
 
@@ -1918,9 +1692,7 @@ fn format_stream_events(
         InputFormat::OpenAiChat => OpenAiChatAdapter::format_stream_events(events, state),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::format_stream_events(events, state),
         InputFormat::AnthropicMessages => AnthropicAdapter::format_stream_events(events, state),
-        InputFormat::Models | InputFormat::GeminiInteractions => {
-            unreachable!("native responses are forwarded before conversion")
-        }
+        InputFormat::Models => unreachable!("native responses are forwarded before conversion"),
     }
 }
 
@@ -1928,7 +1700,6 @@ fn converted_sse_response(
     upstream_response: reqwest::Response,
     input: InputFormat,
     upstream: UpstreamFormat,
-    gemini_chat_usage: Option<bool>,
 ) -> Response<Body> {
     let upstream_headers = upstream_response.headers().clone();
     let stream = upstream_response.bytes_stream();
@@ -1937,7 +1708,6 @@ fn converted_sse_response(
         let mut decoder = SseDecoder::default();
         let mut source_state = StreamState::default();
         let mut target_state = StreamState::default();
-        let mut chat_terminal = GeminiChatTerminal::new(gemini_chat_usage);
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
@@ -1960,7 +1730,7 @@ fn converted_sse_response(
                 }
             };
             for event in events {
-                match convert_sse_event(&event, &input, upstream, &mut source_state, &mut target_state, &mut chat_terminal) {
+                match convert_sse_event(&event, &input, upstream, &mut source_state, &mut target_state) {
                     Ok(outputs) => for output in outputs {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(output.encode()));
                     },
@@ -1976,7 +1746,7 @@ fn converted_sse_response(
         }
         match decoder.finish() {
             Ok(events) => for event in events {
-                match convert_sse_event(&event, &input, upstream, &mut source_state, &mut target_state, &mut chat_terminal) {
+                match convert_sse_event(&event, &input, upstream, &mut source_state, &mut target_state) {
                     Ok(outputs) => for output in outputs {
                         yield Ok::<Bytes, std::io::Error>(Bytes::from(output.encode()));
                     },
@@ -1995,23 +1765,7 @@ fn converted_sse_response(
                 return;
             }
         }
-        if let Some(finish_reason) = chat_terminal.pending {
-            let terminal = LLMStreamEvent::MessageEnd {
-                finish_reason: Some(finish_reason),
-                usage: None,
-                metadata: Default::default(),
-            };
-            match OpenAiChatAdapter::format_stream_events_with_usage(
-                &[terminal], &mut target_state, chat_terminal.include_usage,
-            ) {
-                Ok(outputs) => for output in outputs {
-                    yield Ok::<Bytes, std::io::Error>(Bytes::from(output.encode()));
-                },
-                Err(err) => for output in stream_error_events(&input, &mut target_state, err.to_string()) {
-                    yield Ok::<Bytes, std::io::Error>(Bytes::from(output.encode()));
-                },
-            }
-        } else if !source_state.ended && !chat_terminal.failed {
+        if !source_state.ended {
             for output in stream_error_events(&input, &mut target_state, "upstream stream ended before a terminal event".into()) {
                 yield Ok::<Bytes, std::io::Error>(Bytes::from(output.encode()));
             }
@@ -2029,62 +1783,15 @@ fn converted_sse_response(
     response
 }
 
-struct GeminiChatTerminal {
-    include_usage: Option<bool>,
-    pending: Option<LLMFinishReason>,
-    failed: bool,
-}
-
-impl GeminiChatTerminal {
-    fn new(include_usage: Option<bool>) -> Self {
-        Self {
-            include_usage,
-            pending: None,
-            failed: false,
-        }
-    }
-
-    fn format(
-        &mut self,
-        mut events: Vec<LLMStreamEvent>,
-        state: &mut StreamState,
-    ) -> Result<Vec<SseEvent>, AdapterError> {
-        if self.failed {
-            return Ok(Vec::new());
-        }
-        // Gemini may send its final accounting in a later SSE event than finishReason.
-        // Drain accounting before [DONE] even on opt-out; clients can close at [DONE].
-        // Content deltas are still forwarded immediately.
-        events.retain(|event| match event {
-            LLMStreamEvent::MessageEnd { finish_reason, .. } => {
-                self.pending = *finish_reason;
-                false
-            }
-            LLMStreamEvent::Error { .. } => {
-                self.pending = None;
-                self.failed = true;
-                true
-            }
-            _ => true,
-        });
-        OpenAiChatAdapter::format_stream_events_with_usage(&events, state, self.include_usage)
-    }
-}
-
 fn convert_sse_event(
     event: &SseEvent,
     input: &InputFormat,
     upstream: UpstreamFormat,
     source_state: &mut StreamState,
     target_state: &mut StreamState,
-    chat_terminal: &mut GeminiChatTerminal,
 ) -> Result<Vec<SseEvent>, AdapterError> {
     let events = parse_stream_event(upstream, event, source_state)?;
-    if chat_terminal.include_usage.is_some() {
-        chat_terminal.format(events, target_state)
-    } else {
-        format_stream_events(input, &events, target_state)
-    }
+    format_stream_events(input, &events, target_state)
 }
 
 fn stream_error_events(

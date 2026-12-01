@@ -77,36 +77,6 @@ async fn check_model_probe_uses_provider_protocol() {
 }
 
 #[tokio::test]
-async fn check_gemini_model_uses_native_endpoint_and_reply() {
-    let upstream = spawn_upstream(Router::new().route(
-        "/v1beta/models/gemini-2.5-flash:generateContent",
-        post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-            assert_eq!(headers["x-goog-api-key"], "gemini-key");
-            assert_eq!(body["contents"][0]["parts"][0]["text"], "ping");
-            assert!(body.get("model").is_none());
-            Json(json!({"candidates": [{"content": {"parts": [{"text": "pong"}]}}]}))
-        }),
-    ))
-    .await;
-    let upstream = ProviderConfig::upstream(
-        Protocol::Gemini,
-        format!("{upstream}/v1beta"),
-        Some("gemini-key".into()),
-    );
-    let outcome = probe_provider(
-        &reqwest::Client::new(),
-        upstream.as_upstream().unwrap(),
-        None,
-        Some("gemini-2.5-flash"),
-        Some(Duration::from_secs(2)),
-    )
-    .await
-    .unwrap();
-    assert!(outcome.status.is_success());
-    assert_eq!(outcome.detail, "reply: pong");
-}
-
-#[tokio::test]
 async fn check_failure_reports_status_and_error_body() {
     let upstream = spawn_upstream(Router::new().route(
         "/v1/models",
@@ -1044,7 +1014,7 @@ async fn check_lb_bounds_accepted_error_body_without_replay() {
 }
 
 #[tokio::test]
-async fn gemini_client_only_follows_same_origin_redirects() {
+async fn client_only_follows_same_origin_redirects() {
     use axum::response::Redirect;
     let upstream = spawn_upstream(
         Router::new()
@@ -1056,7 +1026,10 @@ async fn gemini_client_only_follows_same_origin_redirects() {
             ),
     )
     .await;
-    let client = auth::gemini_http_client().unwrap();
+    let client = reqwest::Client::builder()
+        .redirect(auth::cross_origin_redirect_policy())
+        .build()
+        .unwrap();
     assert_eq!(
         client
             .get(format!("{upstream}/same"))

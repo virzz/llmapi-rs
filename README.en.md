@@ -48,7 +48,7 @@ llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <EN
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
 llmapi models [provider | --all | -a] [--timeout <seconds>] # alias: m
 llmapi completion [bash|elvish|fish|powershell|zsh] # alias: comp
-llmapi add <name> --type <chat|responses|messages|gemini|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # alias: a
+llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # alias: a
 llmapi add <name> --type lb --members <provider,provider>
 llmapi rm <name>
 llmapi set default <provider>
@@ -73,9 +73,8 @@ failure classification as request routing.
 `models` (alias `m`) lists the model IDs a provider currently exposes without
 starting the server. It uses the provider named by the argument, or the
 configured default when omitted; `--all` or `-a` lists every provider. The
-command requests `GET /models`, converts Gemini catalogs to the common shape
-(following `nextPageToken` pagination), and applies the provider's configured
-`models` allow-list. It groups output by provider: each provider gets its own
+command requests `GET /models` and applies the provider's configured `models`
+allow-list. It groups output by provider: each provider gets its own
 heading section and its models are listed in a single column. It exits with a
 non-zero status on failure. For a load-balancer provider, `models` tries members
 in configuration order and uses the first member that answers, sharing the
@@ -202,7 +201,7 @@ The server and the reporting CLI use Turso multiprocess WAL on a supported local
 
 The proxy records usage reported by the upstream under the serving provider and model. Cumulative streaming updates share one row. Missing counters remain SQL `NULL`. For OpenAI Chat streams, request usage with `stream_options.include_usage = true`.
 
-Usage snapshots are written asynchronously through a queue of 1024 entries. A full queue or a database write failure logs a warning and drops that snapshot. Pending snapshots can be lost when the process exits. Interaction creation, polling, and resumed streams share a record keyed by provider and interaction ID, with cumulative counters only increasing.
+Usage snapshots are written asynchronously through a queue of 1024 entries. A full queue or a database write failure logs a warning and drops that snapshot. Pending snapshots can be lost when the process exits.
 
 ```toml
 usage_db = false
@@ -212,48 +211,9 @@ Usage is grouped by provider and model. Names match providers exactly. Dates are
 
 ```sh
 llmapi usage
-llmapi usage --name gemini --date 2026-11-24
+llmapi usage --name deepseek --date 2026-11-24
 llmapi usage --date-range 2026-11-01 2026-11-24
 ```
-
-## Gemini upstream
-
-Unsupported non-default conversion parameters (such as Chat `n: 2`, `seed`, and `logprobs: true`) return `400`. Chat `reasoning_effort`, Responses `reasoning`, and Messages `thinking` / `output_config.effort` are not currently mapped to Gemini thinking settings; non-empty settings return `400`. Omit them to use model defaults. Native Interactions requests are unaffected by this conversion restriction.
-
-With tools enabled, Chat / Responses `parallel_tool_calls: false` and Messages `disable_parallel_tool_use: true` return `400` because Gemini cannot guarantee at most one call per turn. Chat streams include upstream usage before `[DONE]` only when `stream_options.include_usage: true`.
-
-Gemini tool-call `thoughtSignature` values round-trip through `extra_content.google.thought_signature` on Chat, Responses, and Messages output items. Clients must preserve this extension when sending tool-call history back.
-
-```toml
-[providers.gemini]
-type = "gemini"
-baseurl = "https://generativelanguage.googleapis.com/v1"
-apikey = "${GEMINI_API_KEY}"
-```
-
-Use a Gemini model such as `gemini-2.5-flash` through
-`/gemini/v1/chat/completions`, `/gemini/v1/responses`, or `/gemini/v1/messages`.
-The proxy calls Google's `generateContent` or `streamGenerateContent` endpoint
-according to the request's `stream` field. List models at `/gemini/v1/models` or
-probe generation with `llmapi check gemini --model gemini-2.5-flash`.
-
-`GET /gemini/v1/models` converts the Gemini model list to OpenAI or Codex
-format, preserving model names, token limits, and `nextPageToken`. Use
-`pageSize` and `pageToken` to request another page.
-
-The Interactions API uses the same Gemini provider. Request bodies, upstream
-responses, and SSE events are forwarded in their native format. Use the
-provider that created the interaction for all subsequent operations.
-
-| Method | Route | Operation |
-| --- | --- | --- |
-| POST | `/gemini/v1/interactions` | Create |
-| GET | `/gemini/v1/interactions/{id}` | Get or resume SSE |
-| POST | `/gemini/v1/interactions/{id}/cancel` | Cancel |
-| DELETE | `/gemini/v1/interactions/{id}` | Delete |
-
-Omit the `/gemini` prefix when Gemini is the default provider. The `baseurl`
-sets the upstream API version.
 
 ## llmapi relay
 

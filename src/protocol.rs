@@ -6,7 +6,6 @@ pub enum InputFormat {
     OpenAiResponses,
     AnthropicMessages,
     Models,
-    GeminiInteractions,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,7 +13,6 @@ pub enum UpstreamFormat {
     OpenAiChat,
     OpenAiResponses,
     AnthropicMessages,
-    Gemini,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,58 +38,12 @@ pub fn detect_route(path: &str) -> Option<Route> {
         .strip_prefix('/')?
         .split_once('/')
         .filter(|(provider, _)| !provider.is_empty() && !matches!(*provider, "." | ".."));
-    if let Some((provider, endpoint)) = named
-        && let Some(input) = detect_endpoint(&format!("/{endpoint}"))
-    {
-        return Some(Route {
-            provider: Some(provider.to_string()),
-            input,
-        });
-    }
-    if interactions_endpoint(path).is_some() {
-        return Some(Route {
-            provider: None,
-            input: InputFormat::GeminiInteractions,
-        });
-    }
-    let (provider, _) = named?;
-    interactions_endpoint(&path[provider.len() + 1..]).map(|_| Route {
+    let (provider, endpoint) = named?;
+    let input = detect_endpoint(&format!("/{endpoint}"))?;
+    Some(Route {
         provider: Some(provider.to_string()),
-        input: InputFormat::GeminiInteractions,
+        input,
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InteractionsEndpoint {
-    Create,
-    Item,
-    Cancel,
-}
-
-pub(crate) fn interactions_endpoint(path: &str) -> Option<(&str, InteractionsEndpoint)> {
-    let path = path
-        .strip_prefix("/v1beta")
-        .or_else(|| path.strip_prefix("/v1"))
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(path);
-    if path == "/interactions" {
-        return Some((path, InteractionsEndpoint::Create));
-    }
-    let resource = path.strip_prefix("/interactions/")?;
-    let (id, endpoint) = match resource.split_once('/') {
-        None => (resource, InteractionsEndpoint::Item),
-        Some((id, "cancel")) => (id, InteractionsEndpoint::Cancel),
-        _ => return None,
-    };
-    if id.is_empty()
-        || matches!(id, "." | "..")
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
-    {
-        return None;
-    }
-    Some((path, endpoint))
 }
 
 fn detect_endpoint(path: &str) -> Option<InputFormat> {
@@ -104,7 +56,7 @@ fn detect_endpoint(path: &str) -> Option<InputFormat> {
     }
 }
 
-/// Canonical upstream endpoint, or the resource prefix for Gemini's model-specific endpoint.
+/// Canonical upstream endpoint.
 /// Chat is the default for a relay without a client format.
 pub fn upstream_for(protocol: Protocol) -> (UpstreamFormat, &'static str) {
     match protocol {
@@ -115,7 +67,6 @@ pub fn upstream_for(protocol: Protocol) -> (UpstreamFormat, &'static str) {
             (UpstreamFormat::OpenAiResponses, "/responses")
         }
         Protocol::Anthropic => (UpstreamFormat::AnthropicMessages, "/messages"),
-        Protocol::Gemini => (UpstreamFormat::Gemini, "/models"),
     }
 }
 

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::{CheckArgs, Cmd};
 use crate::config::{Config, Protocol, ProviderConfig, UpstreamConfig};
 use crate::lb;
-use crate::{auth, codex, models, proxy, redact};
+use crate::{auth, codex, proxy, redact};
 
 impl Cmd {
     pub(super) async fn check(&self, args: &CheckArgs) -> Result<()> {
@@ -73,7 +73,7 @@ impl Cmd {
         };
         match provider {
             ProviderConfig::Upstream(upstream) => {
-                let client = probe_client(upstream.protocol)?;
+                let client = probe_client()?;
                 let timeout = remaining_budget(deadline)?;
                 let outcome = probe_provider(
                     &client,
@@ -259,14 +259,6 @@ pub(super) async fn send_probe(
                 "messages": [{"role": "user", "content": "ping"}]
             })),
         ),
-        (Protocol::Gemini, Some(_)) => (
-            Method::POST,
-            "/models",
-            Some(json!({
-                "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-                "generationConfig": {"maxOutputTokens": 16}
-            })),
-        ),
         (Protocol::Codex, Some(model)) => {
             let mut body = json!({"model": model, "input": "ping"});
             codex::prepare_request(&mut body)?;
@@ -281,12 +273,7 @@ pub(super) async fn send_probe(
         .map(|body| serde_json::to_vec(&body))
         .transpose()
         .context("serialize probe request")?;
-    let mut url = match (upstream.protocol, model) {
-        (Protocol::Gemini, Some(model)) => {
-            proxy::gemini_generate_url(&upstream.base_url, model, false, None)?
-        }
-        _ => proxy::upstream_url(&upstream.base_url, path, query),
-    };
+    let mut url = proxy::upstream_url(&upstream.base_url, path, query);
     if codex && model.is_none() {
         url.push(if url.contains('?') { '&' } else { '?' });
         url.push_str("client_version=");
@@ -367,13 +354,6 @@ async fn finish_probe(
             let body = read_probe_body(response).await?;
             serde_json::from_slice::<Value>(&body)
                 .ok()
-                .and_then(|value| {
-                    if protocol == Protocol::Gemini {
-                        models::from_gemini_catalog(value).ok()
-                    } else {
-                        Some(value)
-                    }
-                })
                 .and_then(|value| model_count(&value))
                 .map(|count| format!("{count} models"))
                 .unwrap_or_else(|| "reachable".into())
@@ -521,15 +501,11 @@ fn redact_json_strings(value: Value, secrets: &[String]) -> Value {
     }
 }
 
-pub(super) fn probe_client(protocol: Protocol) -> Result<reqwest::Client> {
-    let client = if protocol == Protocol::Gemini {
-        auth::gemini_http_client()
-    } else {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-    };
-    client.context("build HTTP client")
+pub(super) fn probe_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .context("build HTTP client")
 }
 
 async fn probe_provider(
@@ -570,11 +546,6 @@ fn response_text(protocol: Protocol, body: &[u8]) -> Option<String> {
                     })
                 }),
             Protocol::Anthropic => value.get("content")?.as_array()?.iter().find_map(json_text),
-            Protocol::Gemini => value["candidates"][0]["content"]["parts"]
-                .as_array()?
-                .iter()
-                .filter(|part| part["thought"] != true)
-                .find_map(|part| part["text"].as_str().map(str::to_owned)),
             Protocol::Codex => None,
         }?;
     Some(text)

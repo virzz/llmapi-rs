@@ -496,7 +496,6 @@ mod tests {
             usage: None,
             config: Arc::new(config.clone()),
             client: client.clone(),
-            gemini_client: client.clone(),
             lb_client: client,
             codex_headers: None,
             lb: Arc::new(crate::lb::State::new(&config)),
