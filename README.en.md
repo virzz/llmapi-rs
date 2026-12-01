@@ -46,6 +46,7 @@ llmapi version # also --version or -v; version comes from CARGO_PKG_VERSION
 llmapi list # aliases: ls, l
 llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <END>]
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
+llmapi models [provider | --all | -a] [--timeout <seconds>] # alias: m
 llmapi completion [bash|elvish|fish|powershell|zsh] # alias: comp
 llmapi add <name> --type <chat|responses|messages|gemini|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # alias: a
 llmapi add <name> --type lb --members <provider,provider>
@@ -68,6 +69,18 @@ to 30 seconds and is the total budget for the command. For a load-balancer
 provider, `check` tries members in configuration order starting from the first
 one, reports the member and attempt count that answered, and uses the same
 failure classification as request routing.
+
+`models` (alias `m`) lists the model IDs a provider currently exposes without
+starting the server. It uses the provider named by the argument, or the
+configured default when omitted; `--all` or `-a` lists every provider. The
+command requests `GET /models`, converts Gemini catalogs to the common shape
+(following `nextPageToken` pagination), and applies the provider's configured
+`models` allow-list. It groups output by provider: each provider gets its own
+heading section and its models are listed in a single column. It exits with a
+non-zero status on failure. For a load-balancer provider, `models` tries members
+in configuration order and uses the first member that answers, sharing the
+provider's time budget across those attempts. `--timeout` defaults to 30 seconds
+and is the budget for each provider.
 
 `completion` writes a shell completion script to stdout. With no shell
 argument, it uses the current shell when detected, or Bash otherwise.

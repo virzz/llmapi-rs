@@ -63,6 +63,9 @@ enum Command {
     List,
     /// Check provider reachability
     Check(CheckArgs),
+    /// List models exposed by a provider
+    #[command(visible_alias = "m")]
+    Models(ModelsArgs),
     /// Show recorded token usage by provider and model
     Usage(usage::UsageArgs),
     /// Add a provider
@@ -122,6 +125,18 @@ struct CheckArgs {
     /// Send a minimal completion request with this model instead of listing models
     #[arg(long)]
     model: Option<String>,
+    /// Request timeout per provider in seconds
+    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+}
+
+#[derive(Debug, Args)]
+struct ModelsArgs {
+    /// Provider name (defaults to the configured default)
+    provider: Option<String>,
+    /// List models for every configured provider
+    #[arg(short, long, conflicts_with = "provider")]
+    all: bool,
     /// Request timeout per provider in seconds
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
@@ -266,14 +281,7 @@ impl Cmd {
         };
         match provider {
             ProviderConfig::Upstream(upstream) => {
-                let client = if upstream.protocol == Protocol::Gemini {
-                    auth::gemini_http_client()
-                } else {
-                    reqwest::Client::builder()
-                        .connect_timeout(Duration::from_secs(15))
-                        .build()
-                }
-                .context("build HTTP client")?;
+                let client = probe_client(upstream.protocol)?;
                 let timeout = remaining_budget(deadline)?;
                 let outcome = probe_provider(
                     &client,
@@ -331,6 +339,7 @@ impl Cmd {
                         args.model.as_deref(),
                         Some(remaining),
                         Some(header_timeout),
+                        None,
                     )
                     .await
                     {
@@ -393,6 +402,150 @@ impl Cmd {
             }
         }
         Ok(())
+    }
+
+    async fn models(&self, args: &ModelsArgs) -> Result<()> {
+        let config = self.load_config()?;
+        let codex_headers = if config.injects.codex {
+            codex::auth_path().and_then(|path| codex::read_auth(&path).ok().flatten())
+        } else {
+            None
+        };
+        let config = config.with_codex(codex_headers.is_some());
+        if config.providers.is_empty() {
+            bail!("no providers configured");
+        }
+        let timeout = Duration::from_secs(args.timeout);
+        let targets: Vec<(&str, &ProviderConfig)> = if args.all {
+            config
+                .providers
+                .iter()
+                .map(|(name, provider)| (name.as_str(), provider))
+                .collect()
+        } else {
+            vec![config.provider(args.provider.as_deref())?]
+        };
+
+        let mut sections = Vec::new();
+        let mut failures = Vec::new();
+        for (name, provider) in targets {
+            let body =
+                match Self::list_models(name, provider, &config, codex_headers.as_ref(), timeout)
+                    .await
+                {
+                    Ok(models) if models.is_empty() => "(no models)".to_string(),
+                    Ok(models) => format_models_body(&models),
+                    Err(error) => {
+                        failures.push(format!("{name}: {error:#}"));
+                        "(error)".to_string()
+                    }
+                };
+            sections.push(format!("{name}\n{body}"));
+        }
+        println!("{}", sections.join("\n\n"));
+        if !failures.is_empty() {
+            bail!("{}", failures.join("\n"));
+        }
+        Ok(())
+    }
+
+    async fn list_models(
+        name: &str,
+        provider: &ProviderConfig,
+        config: &Config,
+        codex_headers: Option<&HeaderMap>,
+        timeout: Duration,
+    ) -> Result<Vec<String>> {
+        match provider {
+            ProviderConfig::Upstream(upstream) => {
+                let client = probe_client(upstream.protocol)?;
+                fetch_models(&client, upstream, codex_headers, timeout).await
+            }
+            ProviderConfig::Lb(lb) => {
+                // One member probe equals one upstream request: no redirects
+                // and no implicit protocol-NACK retries.
+                let client = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(15))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .retry(reqwest::retry::never())
+                    .build()
+                    .context("build HTTP client")?;
+                let deadline = Instant::now() + timeout;
+                let mut failures = Vec::new();
+                let mut attempts = 0;
+                for member in &lb.members {
+                    attempts += 1;
+                    let Some(upstream) = config
+                        .providers
+                        .get(member)
+                        .and_then(ProviderConfig::as_upstream)
+                    else {
+                        failures.push(format!("{member}: provider is not configured"));
+                        continue;
+                    };
+                    if upstream.protocol == Protocol::Codex && codex_headers.is_none() {
+                        failures.push(format!("{member}: Codex credentials are unavailable"));
+                        continue;
+                    }
+                    let Ok(remaining) = remaining_budget(deadline) else {
+                        failures.push(format!("{member}: timeout budget exhausted"));
+                        break;
+                    };
+                    let header_timeout = remaining.min(lb::ATTEMPT_HEADER_TIMEOUT);
+                    let probe = match send_probe(
+                        &client,
+                        upstream,
+                        codex_headers,
+                        None,
+                        Some(remaining),
+                        Some(header_timeout),
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(probe) => probe,
+                        Err(error) => {
+                            failures.push(format!("{member}: {error}"));
+                            continue;
+                        }
+                    };
+                    // Switch on the status code immediately; never wait for a
+                    // failing member's error body before trying the next one.
+                    if lb::is_retryable_status(probe.response.status()) {
+                        failures.push(format!(
+                            "{member}: upstream status {}",
+                            probe.response.status()
+                        ));
+                        continue;
+                    }
+                    let secrets = probe_secrets(upstream, codex_headers);
+                    let models = collect_models(
+                        &client,
+                        upstream,
+                        codex_headers,
+                        deadline,
+                        Some(header_timeout),
+                        probe,
+                        &secrets,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "load balancer {name} models request failed on member {member} after {attempts} attempt(s)"
+                        )
+                    })?;
+                    return Ok(models);
+                }
+                bail!(
+                    "load balancer {name} models request failed after {attempts} attempt(s): {}",
+                    if failures.is_empty() {
+                        "timeout budget exhausted".to_string()
+                    } else {
+                        failures.join("; ")
+                    }
+                );
+            }
+        }
     }
 
     fn add(&self, args: &AddArgs) -> Result<()> {
@@ -514,6 +667,7 @@ impl Cmd {
             }
             Command::List => self.list(),
             Command::Check(args) => self.check(args).await,
+            Command::Models(args) => self.models(args).await,
             Command::Usage(args) => {
                 let config = self.load_config()?;
                 let path = config
@@ -572,6 +726,7 @@ async fn send_probe(
     model: Option<&str>,
     timeout: Option<Duration>,
     header_timeout: Option<Duration>,
+    query: Option<&str>,
 ) -> Result<ProbeResponse> {
     if let Some(model) = model {
         anyhow::ensure!(
@@ -640,7 +795,7 @@ async fn send_probe(
         (Protocol::Gemini, Some(model)) => {
             proxy::gemini_generate_url(&upstream.base_url, model, false, None)?
         }
-        _ => proxy::upstream_url(&upstream.base_url, path, None),
+        _ => proxy::upstream_url(&upstream.base_url, path, query),
     };
     if codex && model.is_none() {
         url.push(if url.contains('?') { '&' } else { '?' });
@@ -873,6 +1028,156 @@ fn redact_json_strings(value: Value, secrets: &[String]) -> Value {
     }
 }
 
+fn probe_client(protocol: Protocol) -> Result<reqwest::Client> {
+    let client = if protocol == Protocol::Gemini {
+        auth::gemini_http_client()
+    } else {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+    };
+    client.context("build HTTP client")
+}
+
+/// Fetch the upstream model catalog for a single provider and return the model
+/// IDs it exposes, honoring the provider's configured allow-list.
+async fn fetch_models(
+    client: &reqwest::Client,
+    upstream: &UpstreamConfig,
+    codex_headers: Option<&HeaderMap>,
+    timeout: Duration,
+) -> Result<Vec<String>> {
+    let deadline = Instant::now() + timeout;
+    let probe = send_probe(
+        client,
+        upstream,
+        codex_headers,
+        None,
+        Some(timeout),
+        None,
+        None,
+    )
+    .await?;
+    let secrets = probe_secrets(upstream, codex_headers);
+    collect_models(
+        client,
+        upstream,
+        codex_headers,
+        deadline,
+        None,
+        probe,
+        &secrets,
+    )
+    .await
+}
+
+/// Safety cap on Gemini catalog pagination, guarding against an upstream that
+/// keeps returning a `nextPageToken`.
+const GEMINI_MAX_PAGES: usize = 100;
+
+/// Read the catalog starting from `first`, following Gemini `nextPageToken`
+/// pages until the catalog is exhausted, the deadline is hit, or the page cap
+/// is reached. Applies the provider's configured allow-list.
+async fn collect_models(
+    client: &reqwest::Client,
+    upstream: &UpstreamConfig,
+    codex_headers: Option<&HeaderMap>,
+    deadline: Instant,
+    header_timeout: Option<Duration>,
+    first: ProbeResponse,
+    secrets: &[String],
+) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    let mut response = first.response;
+    for _ in 0..GEMINI_MAX_PAGES {
+        let (page, next) = read_models_page(response, upstream, secrets).await?;
+        ids.extend(page);
+        let Some(token) = next.filter(|_| upstream.protocol == Protocol::Gemini) else {
+            break;
+        };
+        let remaining = remaining_budget(deadline)?;
+        let page_header_timeout = header_timeout.map(|limit| remaining.min(limit));
+        let query = gemini_page_query(&token);
+        let probe = send_probe(
+            client,
+            upstream,
+            codex_headers,
+            None,
+            Some(remaining),
+            page_header_timeout,
+            Some(&query),
+        )
+        .await?;
+        response = probe.response;
+    }
+    if !upstream.models.is_empty() {
+        ids.retain(|id| upstream.models.iter().any(|allowed| allowed == id));
+    }
+    Ok(ids)
+}
+
+fn gemini_page_query(token: &str) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("pageToken", token);
+    serializer.finish()
+}
+
+/// Read one model catalog page, returning its model IDs plus the Gemini
+/// `nextPageToken` (if any) for the caller to follow.
+async fn read_models_page(
+    response: reqwest::Response,
+    upstream: &UpstreamConfig,
+    secrets: &[String],
+) -> Result<(Vec<String>, Option<String>)> {
+    let status = response.status();
+    if !status.is_success() {
+        let detail = match proxy::read_upstream_body(response, proxy::MAX_ERROR_BODY_BYTES).await {
+            Ok(body) => compact_text(&redact_error_body(&body, secrets)),
+            Err(err) => format!("response body unavailable: {err}"),
+        };
+        bail!("upstream status {status}: {detail}");
+    }
+    let body = read_probe_body(response).await?;
+    let mut value: Value = serde_json::from_slice(&body).context("parse models response")?;
+    let next = value
+        .get("nextPageToken")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if upstream.protocol == Protocol::Gemini {
+        value = models::from_gemini_catalog(value).map_err(|err| anyhow!(err))?;
+    }
+    Ok((model_ids(&value), next))
+}
+
+fn format_models_body(models: &[String]) -> String {
+    let mut table = Table::new();
+    table.set_header(["MODEL"]);
+    for model in models {
+        table.add_row([model.as_str()]);
+    }
+    table.to_string()
+}
+
+fn model_ids(value: &Value) -> Vec<String> {
+    let entries = value
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| value.get("models").and_then(Value::as_array));
+    let Some(entries) = entries else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .or_else(|| entry.get("slug"))
+                .and_then(Value::as_str)
+                .map(|id| id.strip_prefix("models/").unwrap_or(id).to_string())
+        })
+        .collect()
+}
+
 async fn probe_provider(
     client: &reqwest::Client,
     upstream: &UpstreamConfig,
@@ -880,7 +1185,7 @@ async fn probe_provider(
     model: Option<&str>,
     timeout: Option<Duration>,
 ) -> Result<CheckOutcome> {
-    let probe = send_probe(client, upstream, codex_headers, model, timeout, None).await?;
+    let probe = send_probe(client, upstream, codex_headers, model, timeout, None, None).await?;
     let codex = upstream.protocol == Protocol::Codex;
     let secrets = probe_secrets(upstream, codex_headers);
     finish_probe(probe, upstream.protocol, model, codex, &secrets).await
@@ -975,7 +1280,7 @@ fn format_check_report(
 
 fn remaining_budget(deadline: Instant) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    anyhow::ensure!(!remaining.is_zero(), "check timeout budget exhausted");
+    anyhow::ensure!(!remaining.is_zero(), "timeout budget exhausted");
     Ok(remaining)
 }
 
@@ -1745,6 +2050,7 @@ mod tests {
             None,
             Some(Duration::from_secs(5)),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1796,6 +2102,7 @@ mod tests {
             None,
             None,
             Some(Duration::from_secs(5)),
+            None,
             None,
         )
         .await
@@ -1872,6 +2179,7 @@ mod tests {
                 None,
                 Some(Duration::from_secs(5)),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1936,6 +2244,7 @@ mod tests {
             None,
             Some(Duration::from_secs(5)),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1990,6 +2299,7 @@ mod tests {
             None,
             None,
             Some(Duration::from_secs(5)),
+            None,
             None,
         )
         .await
@@ -2833,6 +3143,130 @@ mod tests {
         };
         let error = cmd.check(args).await.unwrap_err();
         assert!(error.to_string().contains("only"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn fetch_models_reads_catalog_and_applies_allow_list() {
+        let upstream = spawn_upstream(Router::new().route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "alpha"}, {"id": "beta"}]})) }),
+        ))
+        .await;
+        let mut config = upstream_config(Protocol::OpenAiChat, upstream, None);
+        let client = probe_client(config.protocol).unwrap();
+        let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["alpha", "beta"]);
+
+        config.models = vec!["beta".into()];
+        let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["beta"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_converts_gemini_catalog() {
+        let upstream = spawn_upstream(Router::new().route(
+            "/models",
+            get(|| async {
+                Json(json!({"models": [
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/embedding-001", "supportedGenerationMethods": ["embedContent"]}
+                ]}))
+            }),
+        ))
+        .await;
+        let config = upstream_config(Protocol::Gemini, upstream, None);
+        let client = probe_client(Protocol::Gemini).unwrap();
+        let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["gemini-2.5-flash"]);
+    }
+
+    #[tokio::test]
+    async fn fetch_models_follows_gemini_pagination() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        let upstream = spawn_upstream(Router::new().route(
+            "/models",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                if params.get("pageToken").map(String::as_str) == Some("next+token") {
+                    Json(json!({"models": [
+                        {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]}
+                    ]}))
+                } else {
+                    Json(json!({
+                        "models": [
+                            {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}
+                        ],
+                        "nextPageToken": "next+token"
+                    }))
+                }
+            }),
+        ))
+        .await;
+        let config = upstream_config(Protocol::Gemini, upstream, None);
+        let client = probe_client(Protocol::Gemini).unwrap();
+        let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["gemini-2.5-flash", "gemini-2.5-pro"]);
+    }
+
+    #[tokio::test]
+    async fn list_models_falls_over_lb_members_in_order() {
+        let bad = spawn_upstream(Router::new().route(
+            "/models",
+            get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+        ))
+        .await;
+        let good = spawn_upstream(Router::new().route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "one"}]})) }),
+        ))
+        .await;
+        let mut config = Config::default();
+        config.injects.codex = false;
+        config
+            .add_provider(
+                "first".into(),
+                ProviderConfig::upstream(Protocol::OpenAiChat, bad, None),
+            )
+            .unwrap();
+        config
+            .add_provider(
+                "second".into(),
+                ProviderConfig::upstream(Protocol::OpenAiChat, good, None),
+            )
+            .unwrap();
+        config
+            .add_provider(
+                "pool".into(),
+                ProviderConfig::lb(vec!["first".into(), "second".into()]),
+            )
+            .unwrap();
+        config.default = "pool".into();
+        let provider = config.providers.get("pool").unwrap();
+        let models = Cmd::list_models("pool", provider, &config, None, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["one"]);
+    }
+
+    #[test]
+    fn models_rejects_all_with_provider() {
+        assert!(Cmd::try_parse_from(["llmapi", "models", "--all", "first"]).is_err());
+    }
+
+    #[test]
+    fn format_models_body_lists_one_model_per_row() {
+        let body = format_models_body(&["gpt-5".into(), "gpt-5-mini".into()]);
+        assert!(body.contains("MODEL"), "{body}");
+        assert_eq!(body.matches("gpt-5").count(), 2, "{body}");
     }
 
     async fn spawn_upstream(router: axum::Router) -> String {

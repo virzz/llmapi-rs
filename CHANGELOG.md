@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+- 新增 `llmapi models [provider | --all | -a]`（别名 `m`），在不启动服务的情况下列出 provider 当前暴露的模型 ID，应用配置的 `models` 允许列表，并按 provider 分组输出。`--timeout` 为每个 provider 的预算；Gemini 目录会自动跟随分页，LB provider 在成员间依序故障切换并共用同一预算。
+
 ## [v0.1.7]（2026-11-20）
 
 - Codex Responses 请求保留缓存选项和显式会话头。
