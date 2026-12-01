@@ -77,6 +77,33 @@ async fn check_model_probe_uses_provider_protocol() {
 }
 
 #[tokio::test]
+async fn check_model_probe_resolves_alias_before_sending() {
+    let upstream = spawn_upstream(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            assert_eq!(body["model"], "upstream-model");
+            Json(json!({"choices": [{"message": {"content": "pong"}}]}))
+        }),
+    ))
+    .await;
+    let mut provider = upstream_config(
+        Protocol::OpenAiChat,
+        format!("{upstream}/v1"),
+        Some("sk-test"),
+    );
+    provider.models = vec!["fast".into()];
+    provider
+        .model_aliases
+        .insert("fast".into(), "upstream-model".into());
+
+    let outcome = probe_provider(&reqwest::Client::new(), &provider, None, Some("fast"), None)
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.detail, "reply: pong");
+}
+
+#[tokio::test]
 async fn check_failure_reports_status_and_error_body() {
     let upstream = spawn_upstream(Router::new().route(
         "/v1/models",
@@ -121,6 +148,7 @@ async fn probe_detail_redacts_credentials_embedded_in_member_url() {
         base_url: format!("http://alice:s3cr3t-url-pass@{host}/v1"),
         api_key: None,
         models: Vec::new(),
+        ..UpstreamConfig::default()
     };
     let secrets = probe_secrets(&upstream, None);
     assert!(
@@ -174,6 +202,7 @@ async fn probe_detail_redacts_sensitive_query_values_from_member_url() {
         base_url: format!("{rejected}/v1?api_key=sk-query-secret"),
         api_key: None,
         models: Vec::new(),
+        ..UpstreamConfig::default()
     };
     let secrets = probe_secrets(&upstream, None);
     assert!(
@@ -252,6 +281,7 @@ async fn probe_detail_redacts_generated_basic_authorization() {
             base_url: format!("http://{userinfo}@{host}/v1"),
             api_key: None,
             models: Vec::new(),
+            ..UpstreamConfig::default()
         };
         let expected = format!("Basic {}", base64_encode(payload.as_bytes()));
         let secrets = probe_secrets(&upstream, None);
@@ -313,6 +343,7 @@ async fn probe_detail_redacts_raw_encoded_query_secrets() {
         base_url: format!("{rejected}/v1?api_key=sk%2Dquery%2Dsecret"),
         api_key: None,
         models: Vec::new(),
+        ..UpstreamConfig::default()
     };
     let secrets = probe_secrets(&upstream, None);
     for expected in ["sk%2Dquery%2Dsecret", "sk-query-secret"] {
@@ -374,6 +405,7 @@ async fn probe_detail_redacts_json_escaped_credentials() {
         base_url: format!("http://alice:p%22ass-word@{host}/v1"),
         api_key: None,
         models: Vec::new(),
+        ..UpstreamConfig::default()
     };
     let secrets = probe_secrets(&upstream, None);
     assert!(secrets.iter().any(|value| value == secret), "{secrets:?}");

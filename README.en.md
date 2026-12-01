@@ -74,7 +74,8 @@ failure classification as request routing.
 starting the server. It uses the provider named by the argument, or the
 configured default when omitted; `--all` or `-a` lists every provider. The
 command requests `GET /models` and applies the provider's configured `models`
-allow-list. It groups output by provider: each provider gets its own
+allow-list. Aliases defined in `modelAliases` are listed as well. It groups
+output by provider: each provider gets its own
 heading section and its models are listed in a single column. It exits with a
 non-zero status on failure. For a load-balancer provider, `models` tries members
 in configuration order and uses the first member that answers, sharing the
@@ -163,6 +164,30 @@ those case-sensitive model IDs. Omit `models` or use an empty list to allow
 any model. Direct HTTP requests for disallowed models return `400`.
 WebSocket requests that violate the restriction close the connection.
 `check --model` also honors the list.
+
+A concrete provider can also define model aliases and override catalog
+metadata:
+
+```toml
+[providers.deepseek]
+type = "chat"
+baseurl = "https://api.deepseek.com/v1"
+modelAliases = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
+contextWindow = 128000
+maxTokens = 8192
+input = ["text"]
+reasoning = true
+```
+
+When a client requests an alias, the proxy replaces the request body's `model`
+with the upstream model ID before forwarding. This also applies to WebSocket
+requests and load-balanced member requests. The `models` allow-list matches the
+model name the client requested, so aliases must themselves be listed when an
+allow-list is enabled. `contextWindow`, `maxTokens`, `input`, and `reasoning`
+override `context_window`, `max_output_tokens`, `input_modalities`, and
+`reasoning` in the `/models` catalog; unset fields keep the upstream value.
+Configuring any alias or metadata disables the raw catalog passthrough and
+`ETag` reuse.
 
 `GET /models` and `GET /v1/models` (also under `/{provider}`) accept upstream
 OpenAI `data` or Codex `models` lists and filter them by the selected
@@ -301,8 +326,10 @@ response. Failover does not guarantee exactly-once upstream execution, and
 
 `GET /models` (also under `/v1` and `/{provider}`) uses the same round-robin
 cursor and returns the selected member's catalog without merging directories.
-Only direct providers without a model restriction forward `If-None-Match`
-and retain the existing `ETag` behavior.
+Only direct providers without a model restriction or model metadata forward
+`If-None-Match` and retain the existing `ETag` behavior. Model aliases are
+resolved by the member that actually handles the request, using that member's
+configuration.
 Session state stored by an upstream (`previous_response_id`, `conversation`)
 should be sent to a concrete provider route, because an `lb` group may switch
 members between requests. Model names are not mapped.

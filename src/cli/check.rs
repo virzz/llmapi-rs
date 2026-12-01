@@ -224,6 +224,7 @@ pub(super) async fn send_probe(
             "model is not allowed by this provider"
         );
     }
+    let model = model.map(|model| upstream.resolve_model(model));
     let api_key = upstream.api_key()?;
     let mut headers = HeaderMap::new();
     auth::apply_api_key(&mut headers, upstream.protocol, api_key.as_deref(), None);

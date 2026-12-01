@@ -119,6 +119,13 @@ pub struct UpstreamConfig {
     /// Allowed model IDs. An empty list allows any model.
     pub models: Vec<String>,
     pub instance_id: Option<String>,
+    /// Client-facing model IDs mapped to the model ID sent upstream.
+    pub model_aliases: BTreeMap<String, String>,
+    /// Model-card overrides applied to every catalog entry.
+    pub context_window: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub input: Vec<String>,
+    pub reasoning: Option<bool>,
 }
 
 /// A round-robin load-balancer group over existing providers.
@@ -196,6 +203,10 @@ pub enum ConfigError {
     EmptyProviderApiKey(String),
     #[error("provider `{0}` has an empty baseurl")]
     InvalidBaseUrl(String),
+    #[error("provider `{0}` has an empty model alias or target")]
+    InvalidModelAlias(String),
+    #[error("provider `{0}` has a zero model context window or token limit")]
+    InvalidModelMetadata(String),
     #[error("unterminated environment variable reference in config value")]
     UnterminatedEnvVar,
     #[error("lb provider `{0}` requires at least one member")]
@@ -414,6 +425,7 @@ impl ProviderConfig {
             api_key,
             models: Vec::new(),
             instance_id: None,
+            ..UpstreamConfig::default()
         })
     }
 
@@ -541,7 +553,29 @@ impl std::fmt::Debug for UpstreamConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
             .field("models", &self.models)
             .field("instance_id", &self.instance_id)
+            .field("model_aliases", &self.model_aliases)
+            .field("context_window", &self.context_window)
+            .field("max_tokens", &self.max_tokens)
+            .field("input", &self.input)
+            .field("reasoning", &self.reasoning)
             .finish()
+    }
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            protocol: Protocol::OpenAiChat,
+            base_url: String::new(),
+            api_key: None,
+            models: Vec::new(),
+            instance_id: None,
+            model_aliases: BTreeMap::new(),
+            context_window: None,
+            max_tokens: None,
+            input: Vec::new(),
+            reasoning: None,
+        }
     }
 }
 
@@ -562,11 +596,24 @@ impl UpstreamConfig {
             // variable is not an error here: it may be provided at serve time.
             expand_env(key.to_string())?;
         }
+        for (alias, target) in &self.model_aliases {
+            if alias.trim().is_empty() || target.trim().is_empty() {
+                return Err(ConfigError::InvalidModelAlias(name.to_string()));
+            }
+        }
+        if self.context_window == Some(0) || self.max_tokens == Some(0) {
+            return Err(ConfigError::InvalidModelMetadata(name.to_string()));
+        }
         Ok(())
     }
 
     pub(crate) fn allows_model(&self, model: &str) -> bool {
         self.models.is_empty() || self.models.iter().any(|allowed| allowed == model)
+    }
+
+    /// Map a client-facing model alias to the ID sent upstream.
+    pub(crate) fn resolve_model<'a>(&'a self, model: &'a str) -> &'a str {
+        self.model_aliases.get(model).map_or(model, String::as_str)
     }
 
     pub fn api_key(&self) -> Result<Option<String>, ConfigError> {
@@ -682,6 +729,21 @@ struct ProviderConfigRaw {
     members: Option<Option<Vec<String>>>,
     #[serde(default)]
     instance_id: Option<String>,
+    #[serde(
+        rename = "modelAliases",
+        alias = "model_aliases",
+        alias = "aliases",
+        default
+    )]
+    model_aliases: BTreeMap<String, String>,
+    #[serde(rename = "contextWindow", alias = "context_window", default)]
+    context_window: Option<u32>,
+    #[serde(rename = "maxTokens", alias = "max_tokens", default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    input: Vec<String>,
+    #[serde(default)]
+    reasoning: Option<bool>,
 }
 
 impl ProviderConfigRaw {
@@ -699,6 +761,14 @@ impl ProviderConfigRaw {
                 }
                 if self.models.is_some() {
                     return Err("lb provider does not accept `models`".into());
+                }
+                if !self.model_aliases.is_empty()
+                    || self.context_window.is_some()
+                    || self.max_tokens.is_some()
+                    || !self.input.is_empty()
+                    || self.reasoning.is_some()
+                {
+                    return Err("lb provider does not accept model metadata".into());
                 }
                 let members = match self.members {
                     Some(Some(members)) => members,
@@ -731,6 +801,11 @@ impl ProviderConfigRaw {
                     api_key: self.api_key.flatten(),
                     models: self.models.flatten().unwrap_or_default(),
                     instance_id: self.instance_id,
+                    model_aliases: self.model_aliases,
+                    context_window: self.context_window,
+                    max_tokens: self.max_tokens,
+                    input: self.input,
+                    reasoning: self.reasoning,
                 }))
             }
         }
@@ -759,6 +834,16 @@ struct UpstreamWire<'a> {
     models: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     instance_id: Option<&'a str>,
+    #[serde(rename = "modelAliases", skip_serializing_if = "BTreeMap::is_empty")]
+    model_aliases: &'a BTreeMap<String, String>,
+    #[serde(rename = "contextWindow", skip_serializing_if = "Option::is_none")]
+    context_window: Option<u32>,
+    #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    input: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -780,6 +865,11 @@ impl Serialize for ProviderConfig {
                 api_key: upstream.api_key.as_deref(),
                 models: &upstream.models,
                 instance_id: upstream.instance_id.as_deref(),
+                model_aliases: &upstream.model_aliases,
+                context_window: upstream.context_window,
+                max_tokens: upstream.max_tokens,
+                input: &upstream.input,
+                reasoning: upstream.reasoning,
             }
             .serialize(serializer),
             Self::Lb(lb) => LbWire {
@@ -1041,6 +1131,56 @@ providers:
             config.providers["anthropic"].protocol(),
             Some(Protocol::Anthropic)
         );
+    }
+
+    #[test]
+    fn loads_model_aliases_and_catalog_metadata() {
+        let yaml = r#"
+default: a
+providers:
+  a:
+    type: chat
+    baseurl: https://a.test/v1
+    apikey: sk-a
+    aliases:
+      fast: upstream-fast
+      smart: upstream-smart
+    contextWindow: 128000
+    maxTokens: 4096
+    input: [text, image]
+    reasoning: true
+"#;
+        let config = Config::parse(Path::new("config.yaml"), yaml).unwrap();
+        let upstream = config.providers["a"].as_upstream().unwrap();
+        assert_eq!(upstream.model_aliases["fast"], "upstream-fast");
+        assert_eq!(upstream.resolve_model("fast"), "upstream-fast");
+        assert_eq!(upstream.resolve_model("other"), "other");
+        assert_eq!(upstream.context_window, Some(128_000));
+        assert_eq!(upstream.max_tokens, Some(4096));
+        assert_eq!(upstream.input, ["text", "image"]);
+        assert_eq!(upstream.reasoning, Some(true));
+
+        let serialized = serde_json::to_value(&config.providers["a"]).unwrap();
+        assert_eq!(serialized["modelAliases"]["fast"], "upstream-fast");
+        assert_eq!(serialized["contextWindow"], 128_000);
+        assert_eq!(serialized["maxTokens"], 4096);
+        assert_eq!(serialized["reasoning"], true);
+    }
+
+    #[test]
+    fn rejects_empty_model_alias_and_zero_metadata() {
+        let empty_alias = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    modelAliases:\n      \"\": target\n";
+        assert!(matches!(
+            Config::parse(Path::new("config.yaml"), empty_alias),
+            Err(ConfigError::InvalidModelAlias(name)) if name == "a"
+        ));
+        let zero_window = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    contextWindow: 0\n";
+        assert!(matches!(
+            Config::parse(Path::new("config.yaml"), zero_window),
+            Err(ConfigError::InvalidModelMetadata(name)) if name == "a"
+        ));
+        let lb_metadata = "default: pool\nproviders:\n  primary:\n    type: chat\n    baseurl: https://a.test\n  pool:\n    type: lb\n    members: [primary]\n    reasoning: true\n";
+        assert!(Config::parse(Path::new("config.yaml"), lb_metadata).is_err());
     }
 
     #[test]

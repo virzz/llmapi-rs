@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::{collections::BTreeMap, sync::OnceLock};
 
 use axum::http::{HeaderMap, header};
 use serde_json::{Map, Value, json};
@@ -22,6 +22,85 @@ pub fn restrict_catalog(value: &mut Value, models: &[String]) {
                     .is_some_and(|id| models.iter().any(|allowed| allowed == id))
             });
         }
+    }
+}
+
+/// Client-facing catalog overrides derived from a provider configuration.
+#[derive(Debug, Clone, Default)]
+pub struct CatalogOptions {
+    pub allowed: Vec<String>,
+    pub aliases: BTreeMap<String, String>,
+    pub context_window: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub input: Vec<String>,
+    pub reasoning: Option<bool>,
+}
+
+impl CatalogOptions {
+    pub fn is_customized(&self) -> bool {
+        !self.aliases.is_empty()
+            || self.context_window.is_some()
+            || self.max_tokens.is_some()
+            || !self.input.is_empty()
+            || self.reasoning.is_some()
+    }
+}
+
+/// Add alias entries and apply model-card overrides before the catalog is
+/// filtered by the allow-list and converted for the requesting client.
+pub fn customize_catalog(value: &mut Value, options: &CatalogOptions) -> Result<(), &'static str> {
+    if !options.is_customized() {
+        return Ok(());
+    }
+    for (list, id) in [("data", "id"), ("models", "slug")] {
+        let Some(entries) = value.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in entries.iter_mut() {
+            apply_metadata(entry, options);
+        }
+        for (alias, target) in &options.aliases {
+            if entries
+                .iter()
+                .any(|entry| entry[id].as_str() == Some(alias))
+            {
+                continue;
+            }
+            let mut entry = entries
+                .iter()
+                .find(|entry| entry[id].as_str() == Some(target))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let Some(object) = entry.as_object_mut() else {
+                return Err("upstream model item is not an object");
+            };
+            object.insert("id".into(), json!(alias));
+            object.insert("slug".into(), json!(alias));
+            object.entry("object").or_insert_with(|| json!("model"));
+            object.entry("created").or_insert_with(|| json!(0));
+            object.entry("owned_by").or_insert_with(|| json!("llmapi"));
+            apply_metadata(&mut entry, options);
+            entries.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn apply_metadata(entry: &mut Value, options: &CatalogOptions) {
+    let Some(object) = entry.as_object_mut() else {
+        return;
+    };
+    if let Some(context_window) = options.context_window {
+        object.insert("context_window".into(), json!(context_window));
+    }
+    if let Some(max_tokens) = options.max_tokens {
+        object.insert("max_output_tokens".into(), json!(max_tokens));
+    }
+    if !options.input.is_empty() {
+        object.insert("input_modalities".into(), json!(options.input));
+    }
+    if let Some(reasoning) = options.reasoning {
+        object.insert("reasoning".into(), json!(reasoning));
     }
 }
 
@@ -237,7 +316,12 @@ fn to_api_model(value: &Value) -> Result<Value, &'static str> {
     // clients ignore unknown fields, and dropping it makes the converted
     // catalog useless for anything that reads model cards.
     let fields = model.as_object_mut().ok_or("invalid model object")?;
-    for field in ["context_window", "max_output_tokens"] {
+    for field in [
+        "context_window",
+        "max_output_tokens",
+        "input_modalities",
+        "reasoning",
+    ] {
         if let Some(field_value) = value.get(field) {
             fields.insert(field.into(), field_value.clone());
         }
@@ -289,6 +373,65 @@ fn to_api_model(value: &Value) -> Result<Value, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn customizes_catalog_with_aliases_and_model_metadata() {
+        let mut value = json!({"data": [{"id": "upstream", "context_window": 1000}]});
+        let options = CatalogOptions {
+            allowed: Vec::new(),
+            aliases: BTreeMap::from([
+                ("fast".into(), "upstream".into()),
+                ("orphan".into(), "missing".into()),
+            ]),
+            context_window: Some(2000),
+            max_tokens: Some(64),
+            input: vec!["text".into(), "image".into()],
+            reasoning: Some(true),
+        };
+        customize_catalog(&mut value, &options).unwrap();
+
+        let entries = value["data"].as_array().unwrap();
+        let find = |id: &str| entries.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(find("upstream")["context_window"], 2000);
+        assert_eq!(find("upstream")["max_output_tokens"], 64);
+        assert_eq!(find("upstream")["reasoning"], true);
+        let alias = find("fast");
+        assert_eq!(alias["id"], "fast");
+        assert_eq!(alias["slug"], "fast");
+        assert_eq!(alias["context_window"], 2000);
+        assert_eq!(alias["input_modalities"], json!(["text", "image"]));
+        assert_eq!(find("orphan")["owned_by"], "llmapi");
+
+        restrict_catalog(&mut value, &["fast".to_string()]);
+        let ids: Vec<&str> = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["fast"]);
+    }
+
+    #[test]
+    fn customizes_model_catalogs_for_codex_clients() {
+        let mut value = json!({"models": [{"id": "upstream", "slug": "upstream"}]});
+        let options = CatalogOptions {
+            aliases: BTreeMap::from([("fast".into(), "upstream".into())]),
+            reasoning: Some(false),
+            ..CatalogOptions::default()
+        };
+        customize_catalog(&mut value, &options).unwrap();
+
+        let codex = for_client(value, true).unwrap();
+        let entries = codex["models"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let alias = entries
+            .iter()
+            .find(|entry| entry["slug"] == "fast")
+            .unwrap();
+        assert_eq!(alias["id"], "fast");
+        assert_eq!(alias["reasoning"], false);
+    }
 
     #[test]
     fn detects_codex_query_or_user_agent() {

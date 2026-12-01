@@ -53,7 +53,7 @@ llmapi daemon start|stop|restart|status|uninstall|remove
 
 `check` 在不启动服务的情况下探测 provider。使用参数指定的 provider；省略参数时使用配置的默认 provider。不带 `--model` 时请求 `GET /models` 并报告模型数量；带 `--model` 时改为发送一个最小补全请求。命令会输出 provider、状态、延迟和简短响应摘要，并在传输错误或非 2xx 响应时以非零状态退出。`--timeout` 默认 30 秒，是本次命令的总时间预算。对负载均衡 provider，`check` 从首成员开始按配置顺序探测，输出最终响应的成员和尝试次数，并使用与请求路由相同的失败分类。
 
-`models`（别名 `m`）在不启动服务的情况下列出 provider 当前暴露的模型 ID。使用参数指定的 provider；省略参数时使用配置的默认 provider，`--all` 或 `-a` 列出所有 provider。命令请求 `GET /models`，并应用 provider 配置的 `models` 允许列表；按 provider 分组输出，每个 provider 一个标题段，模型单独成列。遇到失败时以非零状态退出。对负载均衡 provider，`models` 从首成员开始按配置顺序尝试并取第一个成功的成员目录，成员共享该 provider 的时间预算。`--timeout` 默认 30 秒，是每个 provider 的时间预算。
+`models`（别名 `m`）在不启动服务的情况下列出 provider 当前暴露的模型 ID。使用参数指定的 provider；省略参数时使用配置的默认 provider，`--all` 或 `-a` 列出所有 provider。命令请求 `GET /models`，并应用 provider 配置的 `models` 允许列表；配置了 `modelAliases` 时会同时列出别名。按 provider 分组输出，每个 provider 一个标题段，模型单独成列。遇到失败时以非零状态退出。对负载均衡 provider，`models` 从首成员开始按配置顺序尝试并取第一个成功的成员目录，成员共享该 provider 的时间预算。`--timeout` 默认 30 秒，是每个 provider 的时间预算。
 
 `completion` 将 shell 补全脚本写入 stdout。未指定 shell 参数时使用检测到的当前 shell，否则使用 Bash。
 
@@ -97,6 +97,21 @@ journalctl --user -u llmapi.service -f
 当选中的 provider 使用 `openai-responses` 或 `llmapi` 时，`/responses` 也接受 WebSocket 升级。
 
 普通 provider 可配置 `models = ["gpt-5", "gpt-5-mini"]`，按区分大小写的模型 ID 限制生成请求。省略 `models` 或设置为空列表时不限制模型。直连 HTTP 请求使用未列出的模型时返回 `400`，WebSocket 请求违反限制时关闭连接，`check --model` 也遵守此限制。
+
+普通 provider 还可用 `modelAliases` 定义模型别名，并覆盖模型目录中的元数据：
+
+```toml
+[providers.deepseek]
+type = "chat"
+baseurl = "https://api.deepseek.com/v1"
+modelAliases = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
+contextWindow = 128000
+maxTokens = 8192
+input = ["text"]
+reasoning = true
+```
+
+客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表按客户端请求的模型名匹配，因此启用允许列表时别名本身必须被列出。`contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；未设置的字段保留上游值。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。
 
 `GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。格式转换时会补齐缺失的元数据。
 
@@ -200,7 +215,7 @@ llmapi list
 
 每次成员尝试最多等待 30 秒响应头，并复用 15 秒连接超时；已建立的 SSE 流不受该 30 秒限制。经 LB 的请求不会自动跟随重定向，因此单次成员尝试最多对应一次上游请求。CLI `check` 对每个成员应用相同的响应头上限，同时保持 `--timeout` 为整条命令的总预算。N 个成员全部耗尽前最多等待约 N × 30 秒，不包含响应体读取时间。所有成员均因可切换结果失败时，客户端收到符合自身协议错误结构的 `503 Service Unavailable`，其中包含 `lb` 名称和简短失败摘要。不会把某个成员的 `Retry-After` 冒充为整组状态。请求体只读取一次，每次尝试都从原始客户端输入重新转换，因此跨协议切换不会复用上一成员转换后的请求体或密钥。`upstream_raw` 返回选定成员的原始响应。故障切换不保证上游恰好执行一次，`idempotency-key` 不会在不同 provider 之间去重。
 
-`GET /models`（也支持 `/v1` 和 `/{provider}`）与生成请求共享轮询游标，只返回选定成员的目录，不合并多个目录。只有直连且未配置模型限制的 provider 才会转发 `If-None-Match` 并保留原有的 `ETag` 行为。依赖上游会话状态的请求（`previous_response_id`、`conversation`）应使用具体 provider 路由，因为 `lb` 可能在请求之间切换成员。模型名不做映射。
+`GET /models`（也支持 `/v1` 和 `/{provider}`）与生成请求共享轮询游标，只返回选定成员的目录，不合并多个目录。只有直连且未配置模型限制或模型元数据的 provider 才会转发 `If-None-Match` 并保留原有的 `ETag` 行为。依赖上游会话状态的请求（`previous_response_id`、`conversation`）应使用具体 provider 路由，因为 `lb` 可能在请求之间切换成员。模型别名由实际处理请求的成员按其自身配置解析。
 
 每个生效配置版本原子发布自己的配置和游标。有效配置变更会从零开始新游标，在途请求继续使用旧版本；无效热加载保留上一版本。访问具体 provider 的请求不消耗 `lb` 游标。
 

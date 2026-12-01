@@ -28,6 +28,31 @@ async fn fetch_models_reads_catalog_and_applies_allow_list() {
 }
 
 #[tokio::test]
+async fn fetch_models_lists_aliases_and_keeps_allow_list() {
+    let upstream = spawn_upstream(Router::new().route(
+        "/models",
+        get(|| async { Json(json!({"data": [{"id": "alpha"}]})) }),
+    ))
+    .await;
+    let mut config = upstream_config(Protocol::OpenAiChat, upstream, None);
+    config.model_aliases.insert("fast".into(), "alpha".into());
+    config
+        .model_aliases
+        .insert("orphan".into(), "missing".into());
+    let client = probe_client().unwrap();
+    let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(models, vec!["alpha", "fast", "orphan"]);
+
+    config.models = vec!["fast".into()];
+    let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(models, vec!["fast"]);
+}
+
+#[tokio::test]
 async fn list_models_falls_over_lb_members_in_order() {
     let bad = spawn_upstream(Router::new().route(
         "/models",

@@ -181,6 +181,11 @@ async fn collect_models(
     secrets: &[String],
 ) -> Result<Vec<String>> {
     let mut ids = read_models_page(first.response, secrets).await?;
+    for alias in upstream.model_aliases.keys() {
+        if !ids.iter().any(|id| id == alias) {
+            ids.push(alias.clone());
+        }
+    }
     if !upstream.models.is_empty() {
         ids.retain(|id| upstream.models.iter().any(|allowed| allowed == id));
     }

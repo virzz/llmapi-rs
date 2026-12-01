@@ -41,7 +41,7 @@ enum ResponseMode {
     Models {
         codex_client: bool,
         allow_etag: bool,
-        models: Vec<String>,
+        catalog: models::CatalogOptions,
     },
     /// Transparent same-protocol passthrough.
     Raw,
@@ -318,6 +318,10 @@ pub async fn handle_with_websocket(
             "invalid_request_error",
         );
     }
+    let body = match rewrite_model_alias(upstream, &body) {
+        Some(rewritten) => rewritten,
+        None => body,
+    };
     if upstream.protocol == Protocol::Codex && state.codex_headers.is_none() {
         return protocol_error_response(
             &input,
@@ -504,6 +508,13 @@ async fn proxy_websocket(
                 {
                     return End::Policy(reason.message());
                 }
+                let message = match payload
+                    .filter(|payload| websocket_requires_model_check(payload))
+                    .and_then(|payload| rewrite_model_alias(&upstream, payload))
+                {
+                    Some(rewritten) => replace_websocket_payload(message, rewritten),
+                    None => message,
+                };
                 let closed = matches!(message, AxumMessage::Close(_));
                 let Some(message) = axum_to_tungstenite(message) else {
                     return End::Client { closed: false };
@@ -631,6 +642,23 @@ impl ModelCheckError {
     }
 }
 
+/// Rewrite a client-facing model alias to the upstream model ID configured for
+/// the provider. Returns `None` when the body names no configured alias.
+fn rewrite_model_alias(upstream: &UpstreamConfig, body: &[u8]) -> Option<Bytes> {
+    if upstream.model_aliases.is_empty() {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let target = {
+        let model = value.get("model")?.as_str()?;
+        upstream.model_aliases.get(model)?.clone()
+    };
+    value
+        .as_object_mut()?
+        .insert("model".into(), Value::String(target));
+    serde_json::to_vec(&value).ok().map(Bytes::from)
+}
+
 fn check_request_model(upstream: &UpstreamConfig, body: &[u8]) -> Result<(), ModelCheckError> {
     if upstream.models.is_empty() {
         return Ok(());
@@ -664,6 +692,17 @@ fn websocket_requires_model_check(payload: &[u8]) -> bool {
         Some(kind) => kind == "response.create",
         // Untyped JSON frames keep the historical behaviour.
         None => true,
+    }
+}
+
+/// Swap the payload of a WebSocket frame while keeping its text/binary kind.
+fn replace_websocket_payload(message: AxumMessage, payload: Bytes) -> AxumMessage {
+    match message {
+        AxumMessage::Text(_) => {
+            AxumMessage::Text(String::from_utf8_lossy(&payload).to_string().into())
+        }
+        AxumMessage::Binary(_) => AxumMessage::Binary(payload.to_vec().into()),
+        other => other,
     }
 }
 
@@ -704,9 +743,9 @@ async fn models_response(
     upstream: reqwest::Response,
     codex_client: bool,
     allow_etag: bool,
-    models: &[String],
+    catalog: &models::CatalogOptions,
 ) -> Response<Body> {
-    let mut response = models_response_inner(upstream, codex_client, models).await;
+    let mut response = models_response_inner(upstream, codex_client, catalog).await;
     if !allow_etag {
         // The upstream validator does not describe this catalog.
         response.headers_mut().remove(header::ETAG);
@@ -717,7 +756,7 @@ async fn models_response(
 async fn models_response_inner(
     upstream: reqwest::Response,
     codex_client: bool,
-    allowed_models: &[String],
+    catalog: &models::CatalogOptions,
 ) -> Response<Body> {
     if !upstream.status().is_success() {
         let mut response = raw_upstream_response(upstream);
@@ -757,7 +796,7 @@ async fn models_response_inner(
     };
     let native = value.get(desired_key).and_then(Value::as_array).is_some()
         && value.get(other_key).is_none();
-    if native && allowed_models.is_empty() {
+    if native && catalog.allowed.is_empty() && !catalog.is_customized() {
         let mut response = response(status, body, "application/json");
         copy_response_metadata_headers(&headers, response.headers_mut());
         if let Some(etag) = headers.get(header::ETAG) {
@@ -768,8 +807,16 @@ async fn models_response_inner(
             .append(header::VARY, HeaderValue::from_static("User-Agent"));
         return response;
     }
-    if !allowed_models.is_empty() {
-        models::restrict_catalog(&mut value, allowed_models);
+    if let Err(err) = models::customize_catalog(&mut value, catalog) {
+        return protocol_error_response(
+            &InputFormat::Models,
+            StatusCode::BAD_GATEWAY,
+            err,
+            "api_error",
+        );
+    }
+    if !catalog.allowed.is_empty() {
+        models::restrict_catalog(&mut value, &catalog.allowed);
     }
     let output = match models::for_client(value, codex_client) {
         Ok(output) => output,
@@ -794,6 +841,17 @@ async fn models_response_inner(
     response
 }
 
+fn catalog_options(upstream: &UpstreamConfig) -> models::CatalogOptions {
+    models::CatalogOptions {
+        allowed: upstream.models.clone(),
+        aliases: upstream.model_aliases.clone(),
+        context_window: upstream.context_window,
+        max_tokens: upstream.max_tokens,
+        input: upstream.input.clone(),
+        reasoning: upstream.reasoning,
+    }
+}
+
 fn plan_models(
     upstream: &UpstreamConfig,
     api_key: Option<String>,
@@ -803,7 +861,8 @@ fn plan_models(
     allow_etag: bool,
     follow_redirects: bool,
 ) -> RequestPlan {
-    let allow_etag = allow_etag && upstream.models.is_empty();
+    let catalog = catalog_options(upstream);
+    let allow_etag = allow_etag && catalog.allowed.is_empty() && !catalog.is_customized();
     let mut url = upstream_url(&upstream.base_url, "/models", query);
     if upstream.protocol == Protocol::Codex && !has_client_version(query) {
         url.push(if url.contains('?') { '&' } else { '?' });
@@ -822,7 +881,7 @@ fn plan_models(
         mode: ResponseMode::Models {
             codex_client,
             allow_etag,
-            models: upstream.models.clone(),
+            catalog,
         },
         conditional: allow_etag,
         follow_redirects,
@@ -1085,8 +1144,8 @@ async fn build_response(mode: ResponseMode, upstream: reqwest::Response) -> Resp
         ResponseMode::Models {
             codex_client,
             allow_etag,
-            models,
-        } => models_response(upstream, codex_client, allow_etag, &models).await,
+            catalog,
+        } => models_response(upstream, codex_client, allow_etag, &catalog).await,
         ResponseMode::Raw | ResponseMode::RawUpstream => raw_upstream_response(upstream),
         ResponseMode::Converted {
             input,
@@ -1192,23 +1251,27 @@ async fn attempt_member(
             input,
             body,
             upstream_raw,
-        } => match plan_generate(
-            upstream,
-            api_key,
-            GenerateRequest {
-                input: *input,
-                client_headers,
-                method: method.clone(),
-                query: *query,
-                body,
-                upstream_raw: *upstream_raw,
-                follow_redirects: false,
-            },
-        ) {
-            Ok(plan) => plan,
-            // Recognized request/conversion errors are final: never replayed.
-            Err(response) => return Attempt::Response(*response),
-        },
+        } => {
+            let rewritten = rewrite_model_alias(upstream, body);
+            let body = rewritten.as_ref().unwrap_or(body);
+            match plan_generate(
+                upstream,
+                api_key,
+                GenerateRequest {
+                    input: *input,
+                    client_headers,
+                    method: method.clone(),
+                    query: *query,
+                    body,
+                    upstream_raw: *upstream_raw,
+                    follow_redirects: false,
+                },
+            ) {
+                Ok(plan) => plan,
+                // Recognized request/conversion errors are final: never replayed.
+                Err(response) => return Attempt::Response(*response),
+            }
+        }
     };
     let timeout = state.lb_header_timeout;
     // A request whose body has already been delivered must not be replayed on a

@@ -597,6 +597,92 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn model_aliases_are_rewritten_before_forwarding() {
+        let (upstream, request) = start_upstream(json!({
+            "model":"upstream-model",
+            "choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
+        }))
+        .await;
+        let mut config = test_config(&upstream);
+        config
+            .providers
+            .get_mut("deepseek")
+            .unwrap()
+            .as_upstream_mut()
+            .unwrap()
+            .model_aliases
+            .insert("fast".into(), "upstream-model".into());
+        let proxy = start_proxy(config).await;
+
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/chat/completions"))
+            .json(&json!({
+                "model": "fast",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            request.lock().await.as_ref().unwrap().body["model"],
+            "upstream-model"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_serves_aliases_and_provider_metadata() {
+        let (upstream, _) = start_upstream(json!({
+            "object": "list",
+            "data": [{
+                "id": "upstream-model",
+                "object": "model",
+                "created": 1,
+                "owned_by": "test",
+                "context_window": 1000
+            }]
+        }))
+        .await;
+        let mut config = test_config(&upstream);
+        {
+            let upstream = config
+                .providers
+                .get_mut("deepseek")
+                .unwrap()
+                .as_upstream_mut()
+                .unwrap();
+            upstream
+                .model_aliases
+                .insert("fast".into(), "upstream-model".into());
+            upstream.context_window = Some(2000);
+            upstream.max_tokens = Some(64);
+            upstream.input = vec!["text".into(), "image".into()];
+            upstream.reasoning = Some(true);
+        }
+        let proxy = start_proxy(config).await;
+
+        let value: Value = reqwest::Client::new()
+            .get(format!("http://{proxy}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entries = value["data"].as_array().unwrap();
+        let find = |id: &str| entries.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(find("upstream-model")["context_window"], 2000);
+        assert_eq!(find("upstream-model")["max_output_tokens"], 64);
+        assert_eq!(
+            find("upstream-model")["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(find("upstream-model")["reasoning"], true);
+        assert_eq!(find("fast")["owned_by"], "test");
+        assert_eq!(find("fast")["context_window"], 2000);
+    }
+
     #[derive(Clone)]
     struct RecordedRequest {
         request: Arc<Mutex<Option<CapturedRequest>>>,

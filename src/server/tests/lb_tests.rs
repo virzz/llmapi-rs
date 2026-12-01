@@ -892,6 +892,41 @@ async fn cross_protocol_failover_rebuilds_the_request_for_the_next_member() {
 }
 
 #[tokio::test]
+async fn lb_members_rewrite_model_aliases() {
+    let chat = serve(Router::new().route(
+        "/{*path}",
+        axum::routing::post(|Json(body): Json<Value>| async move {
+            Json(json!({
+                "model": body["model"],
+                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+            }))
+        }),
+    ))
+    .await;
+    let mut config = config_with(&["chat"], &[("chat", &chat, Protocol::OpenAiChat)]);
+    config
+        .providers
+        .get_mut("chat")
+        .unwrap()
+        .as_upstream_mut()
+        .unwrap()
+        .model_aliases
+        .insert("fast".into(), "upstream-model".into());
+    let proxy = start_proxy(config).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{proxy}/pool/chat/completions"))
+        .json(&json!({"model": "fast", "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["model"], "upstream-model");
+}
+
+#[tokio::test]
 async fn conversion_errors_are_final_and_do_not_call_members() {
     let (a, a_calls) = models_member("a").await;
     let (b, b_calls) = models_member("b").await;
