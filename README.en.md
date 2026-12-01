@@ -75,7 +75,7 @@ failure classification as request routing.
 starting the server. It uses the provider named by the argument, or the
 configured default when omitted; `--all` or `-a` lists every provider. The
 command requests `GET /models` and applies the provider's configured `models`
-allow-list. Aliases defined in `modelAliases` are listed as well. It groups
+allow-list. Aliases defined in `alias` are listed as well. It groups
 output by provider: each provider gets its own
 heading section and its models are listed in a single column. It exits with a
 non-zero status on failure. For a load-balancer provider, `models` tries members
@@ -177,7 +177,7 @@ metadata:
 [providers.deepseek]
 type = "chat"
 baseurl = "https://api.deepseek.com/v1"
-modelAliases = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
+alias = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
 contextWindow = 128000
 maxTokens = 8192
 input = ["text"]

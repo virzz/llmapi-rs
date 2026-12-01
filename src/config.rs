@@ -730,7 +730,8 @@ struct ProviderConfigRaw {
     #[serde(default)]
     instance_id: Option<String>,
     #[serde(
-        rename = "modelAliases",
+        rename = "alias",
+        alias = "modelAliases",
         alias = "model_aliases",
         alias = "aliases",
         default
@@ -834,7 +835,7 @@ struct UpstreamWire<'a> {
     models: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     instance_id: Option<&'a str>,
-    #[serde(rename = "modelAliases", skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(rename = "alias", skip_serializing_if = "BTreeMap::is_empty")]
     model_aliases: &'a BTreeMap<String, String>,
     #[serde(rename = "contextWindow", skip_serializing_if = "Option::is_none")]
     context_window: Option<u32>,
@@ -1142,7 +1143,7 @@ providers:
     type: chat
     baseurl: https://a.test/v1
     apikey: sk-a
-    aliases:
+    alias:
       fast: upstream-fast
       smart: upstream-smart
     contextWindow: 128000
@@ -1161,7 +1162,7 @@ providers:
         assert_eq!(upstream.reasoning, Some(true));
 
         let serialized = serde_json::to_value(&config.providers["a"]).unwrap();
-        assert_eq!(serialized["modelAliases"]["fast"], "upstream-fast");
+        assert_eq!(serialized["alias"]["fast"], "upstream-fast");
         assert_eq!(serialized["contextWindow"], 128_000);
         assert_eq!(serialized["maxTokens"], 4096);
         assert_eq!(serialized["reasoning"], true);
@@ -1169,7 +1170,7 @@ providers:
 
     #[test]
     fn rejects_empty_model_alias_and_zero_metadata() {
-        let empty_alias = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    modelAliases:\n      \"\": target\n";
+        let empty_alias = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    alias:\n      \"\": target\n";
         assert!(matches!(
             Config::parse(Path::new("config.yaml"), empty_alias),
             Err(ConfigError::InvalidModelAlias(name)) if name == "a"
