@@ -35,6 +35,12 @@ pub(crate) const MAX_WEBSOCKET_CONNECTIONS: usize = 128;
 const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_ERROR_BODY_BYTES: usize = 1024 * 1024;
 const RESPONSE_MODE_HEADER: &str = "x-llmapi-response-mode";
+/// Cap OpenRouter lookups per catalog request so a large upstream catalog
+/// cannot turn `/models` into a multi-minute request.
+const MAX_EXTERNAL_LOOKUPS: usize = 32;
+/// Overall budget for enriching a catalog from OpenRouter. Enrichment is
+/// best-effort: a slow third party must not stall the response.
+const EXTERNAL_LOOKUP_BUDGET: Duration = Duration::from_secs(6);
 
 /// How an upstream response becomes a client response.
 enum ResponseMode {
@@ -81,7 +87,10 @@ enum SendError {
 
 enum Attempt {
     Response(Response<Body>),
+    /// The member cannot serve this request (transport, credentials, …).
     Switch(String),
+    /// The member rejected the request itself (for example a disallowed model).
+    Rejected(String),
 }
 
 enum LbRequest<'a> {
@@ -692,8 +701,9 @@ fn websocket_requires_model_check(payload: &[u8]) -> bool {
     };
     match value.get("type").and_then(Value::as_str) {
         Some(kind) => kind == "response.create",
-        // Untyped JSON frames keep the historical behaviour.
-        None => true,
+        // Untyped frames only carry a model when they use the request shape;
+        // control frames such as `{}` or `[]` must pass through untouched.
+        None => value.get("model").and_then(Value::as_str).is_some(),
     }
 }
 
@@ -800,20 +810,26 @@ async fn models_response_inner(
     };
     let native = value.get(desired_key).and_then(Value::as_array).is_some()
         && value.get(other_key).is_none();
-    let external = models::external_models(&value, catalog);
+    let mut external = models::external_models(&value, catalog);
+    external.truncate(MAX_EXTERNAL_LOOKUPS);
     let mut changed = false;
     if !external.is_empty() {
-        let mut cards = Vec::with_capacity(external.len());
-        for batch in external.chunks(8) {
-            cards.extend(
-                futures_util::future::join_all(
-                    batch
-                        .iter()
-                        .map(|model| openrouter::lookup(client, &model.author, &model.slug)),
-                )
-                .await,
-            );
-        }
+        let cards = tokio::time::timeout(EXTERNAL_LOOKUP_BUDGET, async {
+            let mut cards = Vec::with_capacity(external.len());
+            for batch in external.chunks(8) {
+                cards.extend(
+                    futures_util::future::join_all(
+                        batch
+                            .iter()
+                            .map(|model| openrouter::lookup(client, &model.author, &model.slug)),
+                    )
+                    .await,
+                );
+            }
+            cards
+        })
+        .await
+        .unwrap_or_default();
         changed = models::apply_external_metadata(&mut value, &external, &cards);
     }
     changed |= match models::customize_catalog(&mut value, catalog) {
@@ -827,7 +843,7 @@ async fn models_response_inner(
             );
         }
     };
-    if native && catalog.allowed.is_empty() && !changed {
+    if native && catalog.allowed.is_empty() && !changed && !catalog.is_customized() {
         let mut response = response(status, body, "application/json");
         copy_response_metadata_headers(&headers, response.headers_mut());
         if let Some(etag) = headers.get(header::ETAG) {
@@ -858,6 +874,9 @@ async fn models_response_inner(
         "application/json",
     );
     copy_response_metadata_headers(&headers, response.headers_mut());
+    // The body no longer matches the upstream representation, so its cache
+    // directives (and the ETag above) must not be reused.
+    response.headers_mut().remove(header::CACHE_CONTROL);
     response
         .headers_mut()
         .append(header::VARY, HeaderValue::from_static("User-Agent"));
@@ -1199,9 +1218,24 @@ async fn lb_dispatch(
 ) -> Response<Body> {
     let input = request.input();
     let mut failures = Vec::new();
+    let mut rejected = 0usize;
+    let mut rejection = None;
     for (index, member) in members.iter().enumerate() {
         match attempt_member(&state, member, client_headers, &request).await {
             Attempt::Response(response) => return response,
+            Attempt::Rejected(reason) => {
+                warn!(
+                    target: "llmapi",
+                    lb = %name,
+                    member = %member,
+                    attempt = index + 1,
+                    reason = %reason,
+                    "load balancer member rejected the request; trying next member"
+                );
+                rejected += 1;
+                rejection = Some(reason.clone());
+                failures.push(format!("{member}: {reason}"));
+            }
             Attempt::Switch(reason) => {
                 warn!(
                     target: "llmapi",
@@ -1220,6 +1254,18 @@ async fn lb_dispatch(
     } else {
         failures.join("; ")
     };
+    // Every member refused the request itself: that is a client error, not an
+    // availability problem.
+    if rejected == members.len()
+        && let Some(rejection) = rejection
+    {
+        return protocol_error_response(
+            &input,
+            StatusCode::BAD_REQUEST,
+            &rejection,
+            "invalid_request_error",
+        );
+    }
     protocol_error_response(
         &input,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1257,7 +1303,7 @@ async fn attempt_member(
                 message,
                 "invalid_request_error",
             )),
-            ModelCheckError::NotAllowed(message) => Attempt::Switch(message.into()),
+            ModelCheckError::NotAllowed(message) => Attempt::Rejected(message.into()),
         };
     }
     if upstream.protocol == Protocol::Codex && state.codex_headers.is_none() {
@@ -1266,6 +1312,10 @@ async fn attempt_member(
     let api_key = match upstream.api_key() {
         Ok(api_key) => api_key,
         Err(err) => return Attempt::Switch(format!("credentials unavailable: {err}")),
+    };
+    let rewritten_body = match request {
+        LbRequest::Generate { body, .. } => rewrite_model_alias(upstream, body),
+        LbRequest::Models { .. } => None,
     };
     let plan = match request {
         LbRequest::Models {
@@ -1287,8 +1337,7 @@ async fn attempt_member(
             body,
             upstream_raw,
         } => {
-            let rewritten = rewrite_model_alias(upstream, body);
-            let body = rewritten.as_ref().unwrap_or(body);
+            let body = rewritten_body.as_ref().unwrap_or(body);
             match plan_generate(
                 upstream,
                 api_key,
@@ -1355,9 +1404,12 @@ async fn attempt_member(
         "load balancer member responded"
     );
     let upstream_response = match request {
-        LbRequest::Generate { body, .. } => {
-            crate::usage::observe(&state.usage, member, body, upstream_response)
-        }
+        LbRequest::Generate { body, .. } => crate::usage::observe(
+            &state.usage,
+            member,
+            rewritten_body.as_deref().unwrap_or(body),
+            upstream_response,
+        ),
         LbRequest::Models { .. } => upstream_response,
     };
     Attempt::Response(build_response(plan.mode, upstream_response, &state.client).await)
@@ -1924,6 +1976,23 @@ fn wants_upstream_raw(uri: &axum::http::Uri, headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_request_frames_require_a_model_check() {
+        assert!(!websocket_requires_model_check(b"{}"));
+        assert!(!websocket_requires_model_check(b"[]"));
+        assert!(!websocket_requires_model_check(b"not json"));
+        assert!(!websocket_requires_model_check(
+            br#"{"type":"response.cancel"}"#
+        ));
+        assert!(websocket_requires_model_check(
+            br#"{"type":"response.create","model":"m"}"#
+        ));
+        assert!(websocket_requires_model_check(br#"{"model":"m"}"#));
+        assert!(!websocket_requires_model_check(
+            br#"{"conversation_id":"c"}"#
+        ));
+    }
 
     #[test]
     fn upstream_error_pages_do_not_leak_into_client_errors() {

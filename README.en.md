@@ -186,9 +186,9 @@ reasoning = true
 
 When a client requests an alias, the proxy replaces the request body's `model`
 with the upstream model ID before forwarding. This also applies to WebSocket
-requests and load-balanced member requests. The `models` allow-list matches the
-model name the client requested, so aliases must themselves be listed when an
-allow-list is enabled. `contextWindow`, `maxTokens`, `input`, and `reasoning`
+requests and load-balanced member requests. The `models` allow-list accepts the
+requested name, the resolved upstream model ID, and any alias defined in the
+configuration. `contextWindow`, `maxTokens`, `input`, and `reasoning`
 override `context_window`, `max_output_tokens`, `input_modalities`, and
 `reasoning` in the `/models` catalog; unset fields keep the upstream value,
 and fields the upstream omits are filled from the bundled default metadata.

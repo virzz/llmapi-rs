@@ -49,7 +49,12 @@ pub async fn lookup(client: &reqwest::Client, author: &str, slug: &str) -> Optio
         fetch(client, author, slug).await
     };
     let ttl = if card.is_some() { HIT_TTL } else { MISS_TTL };
-    cache().lock().unwrap().insert(
+    let mut cache = cache().lock().unwrap();
+    if cache.len() >= 256 {
+        let now = Instant::now();
+        cache.retain(|_, cached| cached.expires > now);
+    }
+    cache.insert(
         key,
         Cached {
             card: card.clone(),
@@ -107,6 +112,7 @@ fn card_from_payload(payload: &Value) -> Option<Value> {
                 .and_then(|value| value.get("context_length"))
         })
         .and_then(Value::as_u64)
+        .filter(|context| *context > 0)
     {
         card.insert("context_window".into(), json!(context));
     }
@@ -115,6 +121,7 @@ fn card_from_payload(payload: &Value) -> Option<Value> {
         .and_then(|value| value.get("max_completion_tokens"))
         .or_else(|| model.get("max_output_tokens"))
         .and_then(Value::as_u64)
+        .filter(|output| *output > 0)
     {
         card.insert("max_output_tokens".into(), json!(output));
     }

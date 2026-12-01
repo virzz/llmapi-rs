@@ -684,6 +684,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_catalog_applies_metadata_without_an_alias() {
+        let (upstream, _) = start_upstream(json!({
+            "object": "list",
+            "data": [{
+                "id": "upstream-model",
+                "object": "model",
+                "created": 1,
+                "owned_by": "test",
+                "context_window": 1000
+            }]
+        }))
+        .await;
+        let mut config = test_config(&upstream);
+        {
+            let upstream = config
+                .providers
+                .get_mut("deepseek")
+                .unwrap()
+                .as_upstream_mut()
+                .unwrap();
+            upstream.context_window = Some(2000);
+            upstream.max_tokens = Some(64);
+        }
+        let proxy = start_proxy(config).await;
+
+        let value: Value = reqwest::Client::new()
+            .get(format!("http://{proxy}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(value["data"][0]["context_window"], 2000);
+        assert_eq!(value["data"][0]["max_output_tokens"], 64);
+    }
+
+    #[tokio::test]
     async fn model_catalog_fills_bundled_deepseek_defaults() {
         let (upstream, _) = start_upstream(json!({
             "object": "list",

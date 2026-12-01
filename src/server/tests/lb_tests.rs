@@ -158,7 +158,14 @@ async fn model_allowlist_rejects_direct_requests_and_skips_ineligible_members() 
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("model is not allowed")
+    );
     assert_eq!(a_calls.count(), 0);
     assert_eq!(b_calls.count(), 1);
 }

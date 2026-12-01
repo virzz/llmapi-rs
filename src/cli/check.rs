@@ -505,6 +505,7 @@ fn redact_json_strings(value: Value, secrets: &[String]) -> Value {
 pub(super) fn probe_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .redirect(auth::cross_origin_redirect_policy())
         .build()
         .context("build HTTP client")
 }

@@ -25,9 +25,12 @@ fn default_config_path_supports_all_formats() {
     fs::create_dir_all(&directory).unwrap();
     assert_eq!(
         Cmd::default_config_path_in(dir.path()),
-        directory.join("llmapi.yaml")
+        directory.join("llmapi.toml")
     );
     for name in ["llmapi.json", "llmapi.yml", "llmapi.toml", "llmapi.yaml"] {
+        let dir = tempdir().unwrap();
+        let directory = dir.path().join(".config/enyo");
+        fs::create_dir_all(&directory).unwrap();
         fs::write(directory.join(name), "").unwrap();
         assert_eq!(
             Cmd::default_config_path_in(dir.path()),

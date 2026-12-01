@@ -302,8 +302,26 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, body)?;
-        Ok(())
+        // Write to a sibling file and rename so a crash never leaves a
+        // truncated configuration behind.
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config".to_owned());
+        let extension = path
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        let temporary = path.with_file_name(format!(".{stem}.{}{extension}", uuid::Uuid::new_v4()));
+        let result = (|| {
+            fs::write(&temporary, body)?;
+            fs::rename(&temporary, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
 
     pub fn add_provider(
@@ -594,21 +612,34 @@ impl UpstreamConfig {
             // Surface a malformed `${VAR` reference now instead of sending the
             // literal text upstream as if it were a credential. An unset
             // variable is not an error here: it may be provided at serve time.
-            expand_env(key.to_string())?;
+            validate_env_syntax(key)?;
         }
         for (alias, target) in &self.model_aliases {
-            if alias.trim().is_empty() || target.trim().is_empty() {
+            if alias.is_empty() || target.is_empty() {
                 return Err(ConfigError::InvalidModelAlias(name.to_string()));
             }
         }
         if self.context_window == Some(0) || self.max_tokens == Some(0) {
             return Err(ConfigError::InvalidModelMetadata(name.to_string()));
         }
+        if let (Some(context_window), Some(max_tokens)) = (self.context_window, self.max_tokens)
+            && max_tokens > context_window
+        {
+            return Err(ConfigError::InvalidModelMetadata(name.to_string()));
+        }
+        if self.models.iter().any(|model| model.is_empty()) {
+            return Err(ConfigError::InvalidModelMetadata(name.to_string()));
+        }
         Ok(())
     }
 
     pub(crate) fn allows_model(&self, model: &str) -> bool {
-        self.models.is_empty() || self.models.iter().any(|allowed| allowed == model)
+        self.models.is_empty()
+            || self.models.iter().any(|allowed| allowed == model)
+            || self.models.iter().any(|allowed| allowed == self.resolve_model(model))
+            // A configured alias is an explicit opt-in even when the allow-list
+            // names neither the alias nor the model it resolves to.
+            || self.model_aliases.contains_key(model)
     }
 
     /// Map a client-facing model alias to the ID sent upstream.
@@ -622,6 +653,14 @@ impl UpstreamConfig {
 
     fn normalize(&mut self) {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        for model in &mut self.models {
+            *model = model.trim().to_string();
+        }
+        let aliases = std::mem::take(&mut self.model_aliases);
+        self.model_aliases = aliases
+            .into_iter()
+            .map(|(alias, target)| (alias.trim().to_string(), target.trim().to_string()))
+            .collect();
     }
 }
 
@@ -907,6 +946,20 @@ fn extension(path: &Path) -> Option<String> {
         .map(|ext| ext.to_ascii_lowercase())
 }
 
+/// Reject an unterminated `${VAR` reference without requiring the variable to
+/// exist yet: secrets may only be provided when the server starts.
+fn validate_env_syntax(value: &str) -> Result<(), ConfigError> {
+    let mut rest = value;
+    while let Some(start) = rest.find("${") {
+        let after_start = &rest[start + 2..];
+        let Some(end) = after_start.find('}') else {
+            return Err(ConfigError::UnterminatedEnvVar);
+        };
+        rest = &after_start[end + 1..];
+    }
+    Ok(())
+}
+
 fn expand_env(value: String) -> Result<String, ConfigError> {
     let mut output = String::with_capacity(value.len());
     let mut rest = value.as_str();
@@ -1077,6 +1130,32 @@ providers:
     }
 
     #[test]
+    fn loads_config_with_an_unset_environment_variable() {
+        let yaml = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: \"${LLMAPI_TEST_VAR_THAT_IS_NOT_SET}\"\n";
+        let config = Config::parse(Path::new("config.yaml"), yaml).unwrap();
+        assert_eq!(
+            config.providers["a"]
+                .as_upstream()
+                .unwrap()
+                .api_key
+                .as_deref(),
+            Some("${LLMAPI_TEST_VAR_THAT_IS_NOT_SET}")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_model_allow_list_and_inconsistent_token_limits() {
+        let empty_model = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: sk-a\n    models:\n      - \"\"\n";
+        assert!(Config::parse(Path::new("config.yaml"), empty_model).is_err());
+
+        let inconsistent = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: sk-a\n    contextWindow: 1000\n    maxTokens: 2000\n";
+        assert!(matches!(
+            Config::parse(Path::new("config.yaml"), inconsistent),
+            Err(ConfigError::InvalidModelMetadata(name)) if name == "a"
+        ));
+    }
+
+    #[test]
     fn debug_output_redacts_credentials() {
         let config = Config::parse(Path::new("config.yaml"), CONFIG_YAML).unwrap();
         let debug = format!("{config:?}");
@@ -1166,6 +1245,26 @@ providers:
         assert_eq!(serialized["contextWindow"], 128_000);
         assert_eq!(serialized["maxTokens"], 4096);
         assert_eq!(serialized["reasoning"], true);
+    }
+
+    #[test]
+    fn model_allow_list_accepts_configured_aliases_and_their_targets() {
+        let yaml = r#"
+default: a
+providers:
+  a:
+    type: chat
+    baseurl: https://a.test/v1
+    apikey: sk-a
+    models: [upstream-fast]
+    alias:
+      fast: upstream-fast
+"#;
+        let config = Config::parse(Path::new("config.yaml"), yaml).unwrap();
+        let upstream = config.providers["a"].as_upstream().unwrap();
+        assert!(upstream.allows_model("upstream-fast"));
+        assert!(upstream.allows_model("fast"));
+        assert!(!upstream.allows_model("unlisted"));
     }
 
     #[test]

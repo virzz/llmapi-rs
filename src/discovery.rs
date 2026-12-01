@@ -158,7 +158,10 @@ impl Discovery {
         let mut bindings = self.bindings.lock().await;
         // A concurrent recover for the same provider may have finished first;
         // its verified binding wins over this older scan.
-        if let Some(binding) = bindings.get_mut(name).filter(|binding| !binding.verified) {
+        if let Some(binding) = bindings
+            .get_mut(name)
+            .filter(|binding| !binding.verified && binding.source == *upstream)
+        {
             binding.base_url = base_url.clone();
             binding.instance_id = Some(id);
             binding.verified = true;

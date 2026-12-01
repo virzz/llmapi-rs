@@ -160,18 +160,18 @@ impl Cmd {
     fn default_config_path() -> PathBuf {
         dirs::home_dir()
             .map(|home| Self::default_config_path_in(&home))
-            .unwrap_or_else(|| PathBuf::from(".config/enyo/llmapi.yaml"))
+            .unwrap_or_else(|| PathBuf::from(".config/enyo/llmapi.toml"))
     }
 
     fn default_config_path_in(home: &Path) -> PathBuf {
         let directory = home.join(".config/enyo");
-        for name in ["llmapi.yaml", "llmapi.toml", "llmapi.yml", "llmapi.json"] {
+        for name in ["llmapi.toml", "llmapi.yaml", "llmapi.yml", "llmapi.json"] {
             let path = directory.join(name);
             if path.is_file() {
                 return path;
             }
         }
-        directory.join("llmapi.yaml")
+        directory.join("llmapi.toml")
     }
 
     fn config_path(&self) -> PathBuf {

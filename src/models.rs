@@ -5,6 +5,7 @@ use std::{
 
 use axum::http::{HeaderMap, header};
 use serde_json::{Map, Value, json};
+use tracing::warn;
 
 pub fn is_codex_client(headers: &HeaderMap, query: Option<&str>) -> bool {
     query.is_some_and(|query| {
@@ -75,6 +76,9 @@ pub fn external_models(value: &Value, options: &CatalogOptions) -> Vec<ExternalM
             let Some(id) = entry.get(key).and_then(Value::as_str) else {
                 continue;
             };
+            if !options.allowed.is_empty() && !options.allowed.iter().any(|allowed| allowed == id) {
+                continue;
+            }
             if model_defaults(id, options.provider.as_deref()).is_some() {
                 continue;
             }
@@ -161,7 +165,7 @@ pub fn customize_catalog(
         };
         for entry in entries.iter_mut() {
             changed |= merge_entry_defaults(entry, &options.aliases, options.provider.as_deref())?;
-            apply_metadata(entry, options);
+            changed |= apply_metadata(entry, options);
         }
         changed |= expose_bundled_aliases(entries, id, options);
         for (alias, target) in &options.aliases {
@@ -179,8 +183,13 @@ pub fn customize_catalog(
             let Some(object) = entry.as_object_mut() else {
                 return Err("upstream model item is not an object");
             };
-            object.insert("id".into(), json!(alias));
-            object.insert("slug".into(), json!(alias));
+            if list == "data" {
+                object.insert("id".into(), json!(alias));
+                object.remove("slug");
+            } else {
+                object.insert("slug".into(), json!(alias));
+                object.remove("id");
+            }
             object.entry("object").or_insert_with(|| json!("model"));
             object.entry("created").or_insert_with(|| json!(0));
             object.entry("owned_by").or_insert_with(|| json!("llmapi"));
@@ -238,15 +247,24 @@ fn expose_bundled_aliases(entries: &mut Vec<Value>, key: &str, options: &Catalog
                 let mut card = card.clone();
                 if let Some(object) = card.as_object_mut() {
                     object.remove("alias");
+                    object.remove("provider");
                 }
                 card
             };
-            entry["id"] = json!(alias);
-            entry["slug"] = json!(alias);
-            entry["name"] = json!(name);
             if key == "slug" {
+                entry["slug"] = json!(alias);
                 entry["display_name"] = json!(name);
+                if let Some(object) = entry.as_object_mut() {
+                    object.remove("id");
+                }
+            } else {
+                entry["id"] = json!(alias);
+                if let Some(object) = entry.as_object_mut() {
+                    object.remove("slug");
+                    object.remove("provider");
+                }
             }
+            entry["name"] = json!(name);
             apply_metadata(&mut entry, options);
             additions.push(entry);
         }
@@ -303,8 +321,9 @@ fn merge_model_defaults(object: &mut Map<String, Value>, id: &str, provider: Opt
 fn merge_card_fields(object: &mut Map<String, Value>, card: &Map<String, Value>) -> bool {
     let mut changed = false;
     for (key, value) in card {
-        // `alias` only describes alternate IDs; it is not part of a model card.
-        if key == "alias" {
+        // `alias` only describes alternate IDs and `provider` only selects the
+        // bundled card; neither is part of a client-facing model card.
+        if key == "alias" || key == "provider" {
             continue;
         }
         if object.get(key).is_none_or(Value::is_null) {
@@ -350,22 +369,40 @@ fn defaults_document() -> &'static Value {
     })
 }
 
-fn apply_metadata(entry: &mut Value, options: &CatalogOptions) {
+fn apply_metadata(entry: &mut Value, options: &CatalogOptions) -> bool {
     let Some(object) = entry.as_object_mut() else {
-        return;
+        return false;
     };
+    let mut changed = false;
     if let Some(context_window) = options.context_window {
-        object.insert("context_window".into(), json!(context_window));
+        let value = json!(context_window);
+        if object.get("context_window") != Some(&value) {
+            object.insert("context_window".into(), value);
+            changed = true;
+        }
     }
     if let Some(max_tokens) = options.max_tokens {
-        object.insert("max_output_tokens".into(), json!(max_tokens));
+        let value = json!(max_tokens);
+        if object.get("max_output_tokens") != Some(&value) {
+            object.insert("max_output_tokens".into(), value);
+            changed = true;
+        }
     }
     if !options.input.is_empty() {
-        object.insert("input_modalities".into(), json!(options.input));
+        let value = json!(options.input);
+        if object.get("input_modalities") != Some(&value) {
+            object.insert("input_modalities".into(), value);
+            changed = true;
+        }
     }
     if let Some(reasoning) = options.reasoning {
-        object.insert("reasoning".into(), json!(reasoning));
+        let value = json!(reasoning);
+        if object.get("reasoning") != Some(&value) {
+            object.insert("reasoning".into(), value);
+            changed = true;
+        }
     }
+    changed
 }
 
 pub fn for_client(value: Value, codex: bool) -> Result<Value, &'static str> {
@@ -381,8 +418,14 @@ pub fn for_client(value: Value, codex: bool) -> Result<Value, &'static str> {
             .ok_or("upstream models response has no data or models array")?;
         let models = data
             .iter()
-            .map(to_codex_model)
-            .collect::<Result<Vec<_>, _>>()?;
+            .filter_map(|entry| match to_codex_model(entry) {
+                Ok(model) => Some(model),
+                Err(err) => {
+                    warn!(target: "llmapi", error = err, "skipping invalid upstream model entry");
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
         Ok(json!({"models": models}))
     } else {
         if value.get("data").and_then(Value::as_array).is_some() {
@@ -396,8 +439,14 @@ pub fn for_client(value: Value, codex: bool) -> Result<Value, &'static str> {
             .ok_or("upstream models response has no data or models array")?;
         let data = models
             .iter()
-            .map(to_api_model)
-            .collect::<Result<Vec<_>, _>>()?;
+            .filter_map(|entry| match to_api_model(entry) {
+                Ok(model) => Some(model),
+                Err(err) => {
+                    warn!(target: "llmapi", error = err, "skipping invalid upstream model entry");
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
         Ok(json!({"object": "list", "data": data}))
     }
 }
@@ -439,7 +488,8 @@ fn to_codex_model(value: &Value) -> Result<Value, &'static str> {
         enrich_deepseek_model(&mut model, source)?;
     }
     enrich_reasoning(&mut model, source)?;
-    model.entry("display_name").or_insert_with(|| json!(id));
+    let display_name = model.get("name").cloned().unwrap_or_else(|| json!(id));
+    model.entry("display_name").or_insert(display_name);
     model
         .entry("supported_reasoning_levels")
         .or_insert_with(|| json!([]));
@@ -719,6 +769,11 @@ fn api_effort(value: &Value) -> Option<Value> {
                 .get("reasoning_effort")
                 .and_then(Value::as_str)
                 .map(|level| json!(level))
+        })
+        // The DeepSeek schema requires the default to be one of the supported
+        // levels; drop a stale default instead of publishing an invalid card.
+        .filter(|level| {
+            supported.is_empty() || supported.iter().any(|supported| supported == level)
         });
 
     if supported.is_empty() && default_level.is_none() {
@@ -765,7 +820,7 @@ mod tests {
         assert_eq!(find("upstream")["reasoning"], true);
         let alias = find("fast");
         assert_eq!(alias["id"], "fast");
-        assert_eq!(alias["slug"], "fast");
+        assert!(alias.get("slug").is_none());
         assert_eq!(alias["context_window"], 2000);
         assert_eq!(alias["input_modalities"], json!(["text", "image"]));
         assert_eq!(find("orphan")["owned_by"], "llmapi");
@@ -797,7 +852,7 @@ mod tests {
             .iter()
             .find(|entry| entry["slug"] == "fast")
             .unwrap();
-        assert_eq!(alias["id"], "fast");
+        assert!(alias.get("id").is_none());
         assert_eq!(alias["reasoning"], false);
     }
 
@@ -1203,10 +1258,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_upstream_catalog_instead_of_returning_empty_list() {
+    fn skips_invalid_upstream_catalog_entries() {
+        // A missing catalog is still a hard error.
         assert!(for_client(json!({"error": "missing"}), true).is_err());
-        assert!(for_client(json!({"data": [{}]}), true).is_err());
-        assert!(for_client(json!({"models": [{}]}), false).is_err());
+
+        let codex = for_client(json!({"data": [{}, {"id": "ok"}]}), true).unwrap();
+        assert_eq!(codex["models"].as_array().unwrap().len(), 1);
+        assert_eq!(codex["models"][0]["slug"], "ok");
+
+        let api = for_client(json!({"models": [{}, {"slug": "ok"}]}), false).unwrap();
+        assert_eq!(api["data"].as_array().unwrap().len(), 1);
+        assert_eq!(api["data"][0]["id"], "ok");
+    }
+
+    #[test]
+    fn metadata_only_configuration_marks_the_catalog_changed() {
+        let options = CatalogOptions {
+            context_window: Some(2000),
+            max_tokens: Some(64),
+            ..CatalogOptions::default()
+        };
+        let mut value = json!({"object": "list", "data": [{"id": "m", "context_window": 1000}]});
+        assert!(customize_catalog(&mut value, &options).unwrap());
+        assert_eq!(value["data"][0]["context_window"], 2000);
+        assert_eq!(value["data"][0]["max_output_tokens"], 64);
+
+        // Applying the same overrides again is a no-op.
+        assert!(!customize_catalog(&mut value, &options).unwrap());
     }
 
     #[test]
@@ -1297,12 +1375,15 @@ mod tests {
                 json!({"data": [{"id": "deepseek-x", "effort": {"supported_levels": "low"}}]}),
                 true
             )
-            .is_err()
+            .unwrap()["models"]
+                .as_array()
+                .unwrap()
+                .is_empty()
         );
         assert_eq!(
             for_client(json!({"data": [{"id": "other", "name": "Other"}]}), true).unwrap()["models"]
                 [0]["display_name"],
-            "other"
+            "Other"
         );
         let unknown = for_client(json!({"data": [{"id": "deepseek-new"}]}), true).unwrap();
         assert_eq!(unknown["models"][0]["priority"], 0);

@@ -1058,10 +1058,7 @@ async fn client_only_follows_same_origin_redirects() {
             ),
     )
     .await;
-    let client = reqwest::Client::builder()
-        .redirect(auth::cross_origin_redirect_policy())
-        .build()
-        .unwrap();
+    let client = probe_client().unwrap();
     assert_eq!(
         client
             .get(format!("{upstream}/same"))
