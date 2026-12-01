@@ -60,11 +60,14 @@ pub(crate) enum Command {
     /// Add a provider
     #[clap(visible_alias = "a")]
     Add(AddArgs),
+    /// Change the default provider
+    Default {
+        /// Provider name
+        provider: String,
+    },
     /// Remove a provider
     #[command(visible_alias = "rm")]
     Remove(RemoveArgs),
-    /// Change llmapi settings
-    Set(SetArgs),
     /// Start the HTTP server
     Server(ServerArgs),
     /// Manage the service (launchd on macOS, systemd on Linux)
@@ -129,18 +132,6 @@ pub(crate) struct ModelsArgs {
     /// Request timeout per provider in seconds
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct SetArgs {
-    #[command(subcommand)]
-    command: SetCommand,
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum SetCommand {
-    /// Set the default provider
-    Default { provider: String },
 }
 
 #[derive(Debug, Args)]
@@ -274,12 +265,10 @@ impl Cmd {
         Ok(())
     }
 
-    fn set(&self, args: &SetArgs) -> Result<()> {
+    fn set_default(&self, provider: &str) -> Result<()> {
         let path = self.config_path();
         let mut config = self.load_config()?;
-        match &args.command {
-            SetCommand::Default { provider } => config.set_default(provider)?,
-        }
+        config.set_default(provider)?;
         config
             .save(&path)
             .with_context(|| format!("save config {}", path.display()))?;
@@ -342,8 +331,8 @@ impl Cmd {
                 Ok(())
             }
             Command::Add(args) => self.add(args),
+            Command::Default { provider } => self.set_default(provider),
             Command::Remove(args) => self.remove(args),
-            Command::Set(args) => self.set(args),
             Command::Server(args) => self.serve(args).await,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             Command::Daemon(args) => args.execute(),

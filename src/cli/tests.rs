@@ -241,12 +241,10 @@ fn parses_required_subcommands() {
     );
     let remove = Cmd::parse_from(["llmapi", "rm", "deepseek"]);
     assert!(matches!(remove.command, Command::Remove(RemoveArgs { .. })));
-    let set = Cmd::parse_from(["llmapi", "set", "default", "deepseek"]);
+    let default = Cmd::parse_from(["llmapi", "default", "deepseek"]);
     assert!(matches!(
-        set.command,
-        Command::Set(SetArgs {
-            command: SetCommand::Default { .. }
-        })
+        default.command,
+        Command::Default { provider } if provider == "deepseek"
     ));
     assert!(matches!(
         Cmd::parse_from(["llmapi", "server"]).command,
@@ -255,7 +253,7 @@ fn parses_required_subcommands() {
 }
 
 #[test]
-fn add_and_set_commands_persist_config() {
+fn add_and_default_commands_persist_config() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("llmapi.yaml");
     let add = Cmd::parse_from([
@@ -290,18 +288,11 @@ fn add_and_set_commands_persist_config() {
     };
     add_openai.add(args).unwrap();
 
-    let set = Cmd::parse_from([
-        "llmapi",
-        "-c",
-        path.to_str().unwrap(),
-        "set",
-        "default",
-        "openai",
-    ]);
-    let Command::Set(args) = &set.command else {
+    let default = Cmd::parse_from(["llmapi", "-c", path.to_str().unwrap(), "default", "openai"]);
+    let Command::Default { provider } = &default.command else {
         unreachable!()
     };
-    set.set(args).unwrap();
+    default.set_default(provider).unwrap();
 
     let config = Config::load(path).unwrap();
     assert_eq!(config.default, "openai");
@@ -433,18 +424,16 @@ fn set_rejects_unavailable_provider_without_rewriting_file() {
         ("missing", "provider not found"),
         ("codex", "injects.codex"),
     ] {
-        let cmd = Cmd::parse_from([
-            "llmapi",
-            "-c",
-            path.to_str().unwrap(),
-            "set",
-            "default",
-            provider,
-        ]);
-        let Command::Set(args) = &cmd.command else {
+        let cmd = Cmd::parse_from(["llmapi", "-c", path.to_str().unwrap(), "default", provider]);
+        let Command::Default { provider } = &cmd.command else {
             unreachable!()
         };
-        assert!(cmd.set(args).unwrap_err().to_string().contains(error_hint));
+        assert!(
+            cmd.set_default(provider)
+                .unwrap_err()
+                .to_string()
+                .contains(error_hint)
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
     }
 }
@@ -592,18 +581,11 @@ fn add_lb_command_persists_members_and_list_shows_them() {
     assert!(!output.contains("alice"), "{output}");
     assert!(!output.contains("s3cr3t"), "{output}");
 
-    let set = Cmd::parse_from([
-        "llmapi",
-        "-c",
-        path.to_str().unwrap(),
-        "set",
-        "default",
-        "pool",
-    ]);
-    let Command::Set(args) = &set.command else {
+    let default = Cmd::parse_from(["llmapi", "-c", path.to_str().unwrap(), "default", "pool"]);
+    let Command::Default { provider } = &default.command else {
         unreachable!()
     };
-    set.set(args).unwrap();
+    default.set_default(provider).unwrap();
     assert_eq!(Config::load(&path).unwrap().default, "pool");
 }
 

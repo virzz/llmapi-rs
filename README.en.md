@@ -52,7 +52,7 @@ llmapi generate-config # print an example configuration to stdout
 llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # alias: a
 llmapi add <name> --type lb --members <provider,provider>
 llmapi rm <name>
-llmapi set default <provider>
+llmapi default <provider>
 llmapi server [--server 127.0.0.1:8080] [--default <provider>]
 llmapi daemon install [--workdir <path>] [--args server ...]
 llmapi daemon start|stop|restart|status|uninstall|remove
@@ -290,7 +290,7 @@ members = ["primary", "secondary"]
 
 ```bash
 llmapi add pool --type lb --members primary,secondary
-llmapi set default pool
+llmapi default pool
 llmapi list
 ```
 
