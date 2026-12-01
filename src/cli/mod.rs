@@ -45,6 +45,8 @@ pub(crate) enum Command {
         #[arg(help = "shell type")]
         shell: Option<Shell>,
     },
+    /// Print an example configuration
+    GenerateConfig,
     /// List configured providers
     #[command(visible_aliases = ["ls", "l"])]
     List,
@@ -323,6 +325,10 @@ impl Cmd {
                 generate(shell, &mut Self::command(), "llmapi", &mut io::stdout());
                 Ok(())
             }
+            Command::GenerateConfig => {
+                print!("{}", example_config());
+                Ok(())
+            }
             Command::List => self.list(),
             Command::Check(args) => self.check(args).await,
             Command::Models(args) => self.models(args).await,
@@ -343,6 +349,10 @@ impl Cmd {
             Command::Daemon(args) => args.execute(),
         }
     }
+}
+
+fn example_config() -> &'static str {
+    include_str!("../../examples/config.toml")
 }
 
 fn format_provider_list(config: &Config) -> String {

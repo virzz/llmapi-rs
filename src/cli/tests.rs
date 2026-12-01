@@ -7,6 +7,18 @@ use super::*;
 use crate::config::Protocol;
 
 #[test]
+fn generate_config_prints_a_parseable_example() {
+    let cmd = Cmd::parse_from(["llmapi", "generate-config"]);
+    assert!(matches!(cmd.command, Command::GenerateConfig));
+
+    let text = example_config();
+    let parsed: toml::Value = text.parse().unwrap();
+    assert_eq!(parsed["default"].as_str(), Some("deepseek"));
+    assert!(parsed["providers"].get("pool").is_some());
+    assert!(parsed["providers"].get("deepseek").is_some());
+}
+
+#[test]
 fn default_config_path_supports_all_formats() {
     let dir = tempdir().unwrap();
     let directory = dir.path().join(".config/enyo");

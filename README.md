@@ -40,6 +40,7 @@ llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <EN
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
 llmapi models [provider | --all | -a] [--timeout <seconds>] # 别名 m
 llmapi completion [bash|elvish|fish|powershell|zsh] # 别名: comp
+llmapi generate-config # 输出示例配置到 stdout
 llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # 别名 a
 llmapi add <name> --type lb --members <provider,provider>
 llmapi rm <name>
@@ -56,6 +57,8 @@ llmapi daemon start|stop|restart|status|uninstall|remove
 `models`（别名 `m`）在不启动服务的情况下列出 provider 当前暴露的模型 ID。使用参数指定的 provider；省略参数时使用配置的默认 provider，`--all` 或 `-a` 列出所有 provider。命令请求 `GET /models`，并应用 provider 配置的 `models` 允许列表；配置了 `modelAliases` 时会同时列出别名。按 provider 分组输出，每个 provider 一个标题段，模型单独成列。遇到失败时以非零状态退出。对负载均衡 provider，`models` 从首成员开始按配置顺序尝试并取第一个成功的成员目录，成员共享该 provider 的时间预算。`--timeout` 默认 30 秒，是每个 provider 的时间预算。
 
 `completion` 将 shell 补全脚本写入 stdout。未指定 shell 参数时使用检测到的当前 shell，否则使用 Bash。
+
+`generate-config` 将一份可直接保存为 `llmapi.toml` 的示例配置写入 stdout，包含 Chat、Responses、Messages 和负载均衡 provider。命令不读取或修改现有配置文件。
 
 `add --apikey` 以不回显的方式提示输入密钥。管道输入使用
 `printf '%s\n' "$API_KEY" | llmapi add <name> --type chat --baseurl <url> --apikey-stdin`。

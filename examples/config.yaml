@@ -7,6 +7,12 @@ providers:
     type: chat
     baseurl: https://api.deepseek.com/v1
     apikey: ${DEEPSEEK_API_KEY}
+    # Optional model aliases and catalog metadata:
+    # modelAliases: {fast: deepseek-chat, smart: deepseek-reasoner}
+    # contextWindow: 128000
+    # maxTokens: 8192
+    # input: [text]
+    # reasoning: true
   openai:
     type: responses
     baseurl: https://api.openai.com/v1

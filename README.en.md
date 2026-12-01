@@ -48,6 +48,7 @@ llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <EN
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
 llmapi models [provider | --all | -a] [--timeout <seconds>] # alias: m
 llmapi completion [bash|elvish|fish|powershell|zsh] # alias: comp
+llmapi generate-config # print an example configuration to stdout
 llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # alias: a
 llmapi add <name> --type lb --members <provider,provider>
 llmapi rm <name>
@@ -84,6 +85,10 @@ and is the budget for each provider.
 
 `completion` writes a shell completion script to stdout. With no shell
 argument, it uses the current shell when detected, or Bash otherwise.
+
+`generate-config` writes an example configuration to stdout that can be saved
+directly as `llmapi.toml`, covering Chat, Responses, Messages, and load-balancer
+providers. It does not read or modify an existing configuration file.
 
 `add --apikey` prompts without echoing the key. For piped input, use
 `printf '%s\n' "$API_KEY" | llmapi add <name> --type chat --baseurl <url> --apikey-stdin`.
