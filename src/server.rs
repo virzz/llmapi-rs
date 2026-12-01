@@ -683,6 +683,39 @@ mod tests {
         assert_eq!(find("fast")["context_window"], 2000);
     }
 
+    #[tokio::test]
+    async fn model_catalog_fills_bundled_deepseek_defaults() {
+        let (upstream, _) = start_upstream(json!({
+            "object": "list",
+            "data": [{"id": "deepseek-flash"}]
+        }))
+        .await;
+        let proxy = start_proxy(test_config(&upstream)).await;
+
+        let value: Value = reqwest::Client::new()
+            .get(format!("http://{proxy}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entry = &value["data"][0];
+        assert_eq!(value["object"], "list");
+        assert_eq!(entry["name"], "DeepSeek-V4.1-Flash");
+        assert_eq!(entry["context_window"], 1048576);
+        assert_eq!(entry["max_output_tokens"], 393216);
+        assert_eq!(entry["input_modalities"], json!(["text", "image"]));
+        assert_eq!(
+            entry["effort"],
+            json!({"supported_levels": ["low", "high", "max"], "default_level": "high"})
+        );
+        assert_eq!(
+            entry["api_capabilities"]["anthropic_messages"]["tool_update"],
+            "addition-only"
+        );
+    }
+
     #[derive(Clone)]
     struct RecordedRequest {
         request: Arc<Mutex<Option<CapturedRequest>>>,

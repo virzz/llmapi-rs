@@ -114,9 +114,9 @@ input = ["text"]
 reasoning = true
 ```
 
-客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表按客户端请求的模型名匹配，因此启用允许列表时别名本身必须被列出。`contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；未设置的字段保留上游值。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。
+客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表按客户端请求的模型名匹配，因此启用允许列表时别名本身必须被列出。`contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；未设置的字段保留上游值，上游缺失的字段再使用内置默认元数据补齐。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。
 
-`GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。格式转换时会补齐缺失的元数据。
+`GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。转换结果与 [DeepSeek 模型列表格式](https://api-docs.deepseek.com/zh-cn/api/list-models) 对齐：补齐 `name`、`context_window`、`max_input_tokens`、`max_output_tokens`、`input_modalities`、`output_modalities`、`api_capabilities`，并把 Codex 的推理档位或 `reasoning_effort` 归一化为 `effort.supported_levels` 与 `effort.default_level`。内置默认元数据会补齐上游缺失的字段：`deepseek-flash`、`deepseek-v4-pro`、`tencent/hy4`、`tencent/hy4-flash` 对所有 provider 生效，`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna` 则按 provider 区分（`openai-chat`/`openai-responses`/`llmapi` 使用 `openai` 版本，`codex` 使用 `openai-codex` 版本）；内置模型条目里的 `alias` 映射会以别名 ID 和显示名暴露为额外模型（例如 `deepseek-flash-cyber = "Deepseek Flash Cyber"`），并继承目标模型的元数据，仅当上游已提供目标模型时才会出现；未命中内置表的模型保持上游原样；其中仍缺少 `context_window` 或 `max_output_tokens` 的模型，会按 `owned_by`（或 `author/slug` 形式的模型 ID）向 `https://openrouter.ai/api/v1/model/{author}/{slug}` 查询公开元数据，只补缺、不覆盖上游字段，并按进程缓存（命中 24 小时、未找到 1 小时）。
 
 `GET /providers` 返回当前默认 provider 和所有已配置 provider。每个已配置的 `apikey` 返回为 `***`；未设置的密钥会被省略。该端点不会展开环境变量，也不会联系上游 provider。
 

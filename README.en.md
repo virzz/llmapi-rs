@@ -190,7 +190,8 @@ requests and load-balanced member requests. The `models` allow-list matches the
 model name the client requested, so aliases must themselves be listed when an
 allow-list is enabled. `contextWindow`, `maxTokens`, `input`, and `reasoning`
 override `context_window`, `max_output_tokens`, `input_modalities`, and
-`reasoning` in the `/models` catalog; unset fields keep the upstream value.
+`reasoning` in the `/models` catalog; unset fields keep the upstream value,
+and fields the upstream omits are filled from the bundled default metadata.
 Configuring any alias or metadata disables the raw catalog passthrough and
 `ETag` reuse.
 
@@ -198,7 +199,7 @@ Configuring any alias or metadata disables the raw catalog passthrough and
 OpenAI `data` or Codex `models` lists and filter them by the selected
 provider's model allowlist. Codex requests (identified by
 `client_version` or a Codex User-Agent) receive `models`; other clients receive
-OpenAI `data`. Missing metadata is synthesized when converting between formats.
+OpenAI `data`. Conversions follow the [DeepSeek model-list schema](https://api-docs.deepseek.com/zh-cn/api/list-models): `name`, `context_window`, `max_input_tokens`, `max_output_tokens`, `input_modalities`, `output_modalities`, and `api_capabilities` are preserved, and Codex reasoning levels or `reasoning_effort` are normalized into `effort.supported_levels` and `effort.default_level`. Bundled defaults fill missing fields: `deepseek-flash`, `deepseek-v4-pro`, `tencent/hy4`, and `tencent/hy4-flash` apply to every provider, while `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna` have separate `openai` and `openai-codex` cards (`openai-chat`/`openai-responses`/`llmapi` use `openai`, `codex` uses `openai-codex`). An `alias` mapping inside a bundled entry exposes alternate IDs with their display names (for example `deepseek-flash-cyber = "Deepseek Flash Cyber"`), inheriting the target model's metadata whenever the upstream serves that target; models without a bundled entry keep the upstream shape; when `context_window` or `max_output_tokens` is still missing, the proxy queries public metadata from `https://openrouter.ai/api/v1/model/{author}/{slug}` using `owned_by` (or the `author/slug` model ID), fills only the gaps, and caches the result per process (24 hours on a hit, 1 hour on a miss).
 
 `GET /providers` returns the active default and all configured providers. Each
 configured `apikey` is returned as `***`; unset keys are omitted. The endpoint

@@ -13,6 +13,7 @@ mod discovery;
 pub mod lb;
 pub mod model;
 mod models;
+mod openrouter;
 pub mod protocol;
 pub mod proxy;
 mod redact;

@@ -20,7 +20,7 @@ use super::{
     config::{Protocol, ProviderConfig, UpstreamConfig},
     lb,
     model::{LLMRequest, LLMResponse},
-    models,
+    models, openrouter,
     protocol::{InputFormat, UpstreamFormat, detect_route, is_transparent, upstream_for_input},
     redact,
     server::AppState,
@@ -269,7 +269,9 @@ pub async fn handle_with_websocket(
             true,
         );
         return match send_plan(&state, &provider_name, &plan, None).await {
-            Ok(upstream_response) => build_response(plan.mode, upstream_response).await,
+            Ok(upstream_response) => {
+                build_response(plan.mode, upstream_response, &state.client).await
+            }
             Err(err) => send_error_response(&input, err, None),
         };
     }
@@ -370,7 +372,7 @@ pub async fn handle_with_websocket(
     );
     let upstream_response =
         crate::usage::observe(&state.usage, &provider_name, &body, upstream_response);
-    build_response(plan.mode, upstream_response).await
+    build_response(plan.mode, upstream_response, &state.client).await
 }
 
 fn send_error_response(
@@ -744,8 +746,9 @@ async fn models_response(
     codex_client: bool,
     allow_etag: bool,
     catalog: &models::CatalogOptions,
+    client: &reqwest::Client,
 ) -> Response<Body> {
-    let mut response = models_response_inner(upstream, codex_client, catalog).await;
+    let mut response = models_response_inner(upstream, codex_client, catalog, client).await;
     if !allow_etag {
         // The upstream validator does not describe this catalog.
         response.headers_mut().remove(header::ETAG);
@@ -757,6 +760,7 @@ async fn models_response_inner(
     upstream: reqwest::Response,
     codex_client: bool,
     catalog: &models::CatalogOptions,
+    client: &reqwest::Client,
 ) -> Response<Body> {
     if !upstream.status().is_success() {
         let mut response = raw_upstream_response(upstream);
@@ -796,7 +800,34 @@ async fn models_response_inner(
     };
     let native = value.get(desired_key).and_then(Value::as_array).is_some()
         && value.get(other_key).is_none();
-    if native && catalog.allowed.is_empty() && !catalog.is_customized() {
+    let external = models::external_models(&value, catalog);
+    let mut changed = false;
+    if !external.is_empty() {
+        let mut cards = Vec::with_capacity(external.len());
+        for batch in external.chunks(8) {
+            cards.extend(
+                futures_util::future::join_all(
+                    batch
+                        .iter()
+                        .map(|model| openrouter::lookup(client, &model.author, &model.slug)),
+                )
+                .await,
+            );
+        }
+        changed = models::apply_external_metadata(&mut value, &external, &cards);
+    }
+    changed |= match models::customize_catalog(&mut value, catalog) {
+        Ok(changed) => changed,
+        Err(err) => {
+            return protocol_error_response(
+                &InputFormat::Models,
+                StatusCode::BAD_GATEWAY,
+                err,
+                "api_error",
+            );
+        }
+    };
+    if native && catalog.allowed.is_empty() && !changed {
         let mut response = response(status, body, "application/json");
         copy_response_metadata_headers(&headers, response.headers_mut());
         if let Some(etag) = headers.get(header::ETAG) {
@@ -806,14 +837,6 @@ async fn models_response_inner(
             .headers_mut()
             .append(header::VARY, HeaderValue::from_static("User-Agent"));
         return response;
-    }
-    if let Err(err) = models::customize_catalog(&mut value, catalog) {
-        return protocol_error_response(
-            &InputFormat::Models,
-            StatusCode::BAD_GATEWAY,
-            err,
-            "api_error",
-        );
     }
     if !catalog.allowed.is_empty() {
         models::restrict_catalog(&mut value, &catalog.allowed);
@@ -844,6 +867,14 @@ async fn models_response_inner(
 fn catalog_options(upstream: &UpstreamConfig) -> models::CatalogOptions {
     models::CatalogOptions {
         allowed: upstream.models.clone(),
+        provider: Some(
+            match upstream.protocol {
+                Protocol::Codex => "openai-codex",
+                Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::Llmapi => "openai",
+                Protocol::Anthropic => "anthropic",
+            }
+            .to_string(),
+        ),
         aliases: upstream.model_aliases.clone(),
         context_window: upstream.context_window,
         max_tokens: upstream.max_tokens,
@@ -1139,13 +1170,17 @@ async fn send_plan(
     }
 }
 
-async fn build_response(mode: ResponseMode, upstream: reqwest::Response) -> Response<Body> {
+async fn build_response(
+    mode: ResponseMode,
+    upstream: reqwest::Response,
+    client: &reqwest::Client,
+) -> Response<Body> {
     match mode {
         ResponseMode::Models {
             codex_client,
             allow_etag,
             catalog,
-        } => models_response(upstream, codex_client, allow_etag, &catalog).await,
+        } => models_response(upstream, codex_client, allow_etag, &catalog, client).await,
         ResponseMode::Raw | ResponseMode::RawUpstream => raw_upstream_response(upstream),
         ResponseMode::Converted {
             input,
@@ -1325,7 +1360,7 @@ async fn attempt_member(
         }
         LbRequest::Models { .. } => upstream_response,
     };
-    Attempt::Response(build_response(plan.mode, upstream_response).await)
+    Attempt::Response(build_response(plan.mode, upstream_response, &state.client).await)
 }
 
 pub fn response(status: StatusCode, body: Bytes, content_type: &str) -> Response<Body> {

@@ -8,6 +8,7 @@
 - `set default <provider>` 改为顶层 `default <provider>`。
 - 新增 `generate-config` 命令，将包含 Chat、Responses、Messages 和负载均衡 provider 的示例配置输出到 stdout。
 - 普通 provider 新增 `alias` 模型别名，以及 `contextWindow`、`maxTokens`、`input`、`reasoning` 模型目录元数据覆盖。别名在转发前替换为上游模型 ID，`models` 命令同时列出别名；配置覆盖后 `/models` 不再直接透传上游原始目录。
+- `/models` 转换结果与 DeepSeek 模型列表格式对齐：补齐 `name`、`output_modalities`、`api_capabilities` 等字段，并将推理档位归一化为 `effort.supported_levels` / `effort.default_level`。内置默认元数据覆盖 `deepseek-flash`、`deepseek-v4-pro`、`tencent/hy4`、`tencent/hy4-flash` 以及按 provider 区分的 `gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna`（`openai` 与 `openai-codex` 两套），用于补齐上游缺失字段（含 `max_input_tokens`）；内置 `alias` 映射会以别名和显示名暴露额外模型条目，并继承目标模型元数据；未内置的模型在缺少上下文/输出长度时通过 OpenRouter 模型接口查询并缓存元数据；其他模型保持上游原样。
 
 ## [v0.1.7]（2026-11-20）
 

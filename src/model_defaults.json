@@ -1,0 +1,201 @@
+{
+  "models": [
+    {
+      "id": "deepseek-flash",
+      "object": "model",
+      "owned_by": "deepseek",
+      "name": "DeepSeek-V4.1-Flash",
+      "alias": {
+        "deepseek-chat": "DeepSeek Chat",
+        "deepseek-flash-cyber": "Deepseek Flash Cyber",
+        "deepseek-v4-flash": "DeepSeek-V4-Flash"
+      },
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "effort": {
+        "supported_levels": ["low", "high", "max"],
+        "default_level": "high"
+      },
+      "api_capabilities": {
+        "anthropic_messages": {
+          "system_prompt_update": "in-history",
+          "tool_update": "addition-only"
+        }
+      }
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "object": "model",
+      "owned_by": "deepseek",
+      "name": "DeepSeek-V4-Pro",
+      "context_window": 1048576,
+      "max_output_tokens": 393216,
+      "input_modalities": ["text"],
+      "output_modalities": ["text"],
+      "effort": {
+        "supported_levels": ["low", "high", "max"],
+        "default_level": "high"
+      },
+      "api_capabilities": {
+        "anthropic_messages": {
+          "system_prompt_update": "leading-only",
+          "tool_update": "leading-only"
+        }
+      }
+    },
+    {
+      "id": "tencent/hy4",
+      "object": "model",
+      "owned_by": "tencent",
+      "name": "Tencent Hy4",
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true
+    },
+    {
+      "id": "tencent/hy4-flash",
+      "object": "model",
+      "owned_by": "tencent",
+      "name": "Tencent Hy4 Flash",
+      "context_window": 1048576,
+      "max_output_tokens": 65536,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "object": "model",
+      "owned_by": "openai",
+      "provider": "openai",
+      "name": "GPT-6.2 Astra",
+      "context_window": 1050000,
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "object": "model",
+      "owned_by": "openai",
+      "provider": "openai",
+      "name": "GPT-6.2 Sol",
+      "context_window": 1050000,
+      "max_input_tokens": 922000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "object": "model",
+      "owned_by": "openai",
+      "provider": "openai",
+      "name": "GPT-6.1 Terra",
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6-luna",
+      "object": "model",
+      "owned_by": "openai",
+      "provider": "openai",
+      "name": "GPT-6 Luna",
+      "context_window": 1050000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "object": "model",
+      "owned_by": "openai-codex",
+      "provider": "openai-codex",
+      "name": "GPT-6.2 Astra",
+      "context_window": 272000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "object": "model",
+      "owned_by": "openai-codex",
+      "provider": "openai-codex",
+      "name": "GPT-6.2 Sol",
+      "context_window": 500000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "object": "model",
+      "owned_by": "openai-codex",
+      "provider": "openai-codex",
+      "name": "GPT-6.1 Terra",
+      "context_window": 500000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    },
+    {
+      "id": "gpt-6-luna",
+      "object": "model",
+      "owned_by": "openai-codex",
+      "provider": "openai-codex",
+      "name": "GPT-6 Luna",
+      "context_window": 272000,
+      "max_output_tokens": 128000,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "reasoning": true,
+      "effort": {
+        "supported_levels": ["none", "low", "medium", "high", "xhigh", "max"],
+        "default_level": "high"
+      }
+    }
+  ]
+}
