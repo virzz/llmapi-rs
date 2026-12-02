@@ -150,7 +150,7 @@ pub async fn handle_with_websocket(
                 "invalid_request_error",
             );
         }
-        let (name, provider) = match state.config.provider(route.provider.as_deref()) {
+        let (name, provider) = match state.config.route_provider(route.provider.as_deref()) {
             Ok((name, provider)) => (name.to_owned(), provider.clone()),
             Err(err) => {
                 return protocol_error_response(
@@ -214,7 +214,7 @@ pub async fn handle_with_websocket(
             "invalid_request_error",
         );
     }
-    let (provider_name, provider) = match state.config.provider(route.provider.as_deref()) {
+    let (provider_name, provider) = match state.config.route_provider(route.provider.as_deref()) {
         Ok((name, provider)) => (name.to_owned(), provider.clone()),
         Err(err) => {
             return protocol_error_response(

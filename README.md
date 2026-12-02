@@ -97,6 +97,8 @@ journalctl --user -u llmapi.service -f
 
 各生成路由均支持 `/v1`，例如 `/v1/responses` 和 `/{provider}/v1/responses`。
 
+端点前的路径段多于一个时（provider 名从不包含 `/`），该前缀会被当作客户端自身的基础路径，选择默认 provider。因此 Codex 这类把基础地址指到更深路径的客户端可以直接工作：`/backend-api/codex/v1/models`、`/backend-api/codex/v1/responses` 都路由到默认 provider。只有单段前缀才必须匹配已配置的 provider，否则仍返回 `404 provider not found`。
+
 当选中的 provider 使用 `openai-responses` 或 `llmapi` 时，`/responses` 也接受 WebSocket 升级。
 
 普通 provider 可配置 `models = ["gpt-5", "gpt-5-mini"]`，按区分大小写的模型 ID 限制生成请求。省略 `models` 或设置为空列表时不限制模型。直连 HTTP 请求使用未列出的模型时返回 `400`，WebSocket 请求违反限制时关闭连接，`check --model` 也遵守此限制。
@@ -116,7 +118,7 @@ reasoning = true
 
 客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表接受客户端请求名、别名解析后的上游模型 ID，以及配置中显式定义的别名。`contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；未设置的字段保留上游值，上游缺失的字段再使用内置默认元数据补齐。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。
 
-`GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。转换结果与 [DeepSeek 模型列表格式](https://api-docs.deepseek.com/zh-cn/api/list-models) 对齐：补齐 `name`、`context_window`、`max_input_tokens`、`max_output_tokens`、`input_modalities`、`output_modalities`、`api_capabilities`，并把 Codex 的推理档位或 `reasoning_effort` 归一化为 `effort.supported_levels` 与 `effort.default_level`。内置默认元数据会补齐上游缺失的字段：`deepseek-flash`、`deepseek-v4-pro`、`tencent/hy4`、`tencent/hy4-flash` 对所有 provider 生效，`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna` 则按 provider 区分（`openai-chat`/`openai-responses`/`llmapi` 使用 `openai` 版本，`codex` 使用 `openai-codex` 版本）；内置模型条目里的 `alias` 映射会以别名 ID 和显示名暴露为额外模型（例如 `deepseek-flash-cyber = "Deepseek Flash Cyber"`），并继承目标模型的元数据，仅当上游已提供目标模型时才会出现；未命中内置表的模型保持上游原样；其中仍缺少 `context_window` 或 `max_output_tokens` 的模型，会按 `owned_by`（或 `author/slug` 形式的模型 ID）向 `https://openrouter.ai/api/v1/model/{author}/{slug}` 查询公开元数据，只补缺、不覆盖上游字段，并按进程缓存（命中 24 小时、未找到 1 小时）。
+`GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀，以及 `/backend-api/codex/v1` 这类多段客户端基础路径）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。转换结果与 [DeepSeek 模型列表格式](https://api-docs.deepseek.com/zh-cn/api/list-models) 对齐：补齐 `name`、`context_window`、`max_input_tokens`、`max_output_tokens`、`input_modalities`、`output_modalities`、`api_capabilities`，并把 Codex 的推理档位或 `reasoning_effort` 归一化为 `effort.supported_levels` 与 `effort.default_level`。内置默认元数据会补齐上游缺失的字段：`deepseek-flash`、`deepseek-v4-pro`、`tencent/hy4`、`tencent/hy4-flash` 对所有 provider 生效，`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna` 则按 provider 区分（`openai-chat`/`openai-responses`/`llmapi` 使用 `openai` 版本，`codex` 使用 `openai-codex` 版本）；内置模型条目里的 `alias` 映射会以别名 ID 和显示名暴露为额外模型（例如 `deepseek-flash-cyber = "Deepseek Flash Cyber"`），并继承目标模型的元数据，仅当上游已提供目标模型时才会出现；未命中内置表的模型保持上游原样；其中仍缺少 `context_window` 或 `max_output_tokens` 的模型，会按 `owned_by`（或 `author/slug` 形式的模型 ID）向 `https://openrouter.ai/api/v1/model/{author}/{slug}` 查询公开元数据，只补缺、不覆盖上游字段，并按进程缓存（命中 24 小时、未找到 1 小时）。
 
 `GET /providers` 返回当前默认 provider 和所有已配置 provider。每个已配置的 `apikey` 返回为 `***`；未设置的密钥会被省略。该端点不会展开环境变量，也不会联系上游 provider。
 
@@ -218,7 +220,7 @@ llmapi list
 
 每次成员尝试最多等待 30 秒响应头，并复用 15 秒连接超时；已建立的 SSE 流不受该 30 秒限制。经 LB 的请求不会自动跟随重定向，因此单次成员尝试最多对应一次上游请求。CLI `check` 对每个成员应用相同的响应头上限，同时保持 `--timeout` 为整条命令的总预算。N 个成员全部耗尽前最多等待约 N × 30 秒，不包含响应体读取时间。所有成员均因可切换结果失败时，客户端收到符合自身协议错误结构的 `503 Service Unavailable`，其中包含 `lb` 名称和简短失败摘要。不会把某个成员的 `Retry-After` 冒充为整组状态。请求体只读取一次，每次尝试都从原始客户端输入重新转换，因此跨协议切换不会复用上一成员转换后的请求体或密钥。`upstream_raw` 返回选定成员的原始响应。故障切换不保证上游恰好执行一次，`idempotency-key` 不会在不同 provider 之间去重。
 
-`GET /models`（也支持 `/v1` 和 `/{provider}`）与生成请求共享轮询游标，只返回选定成员的目录，不合并多个目录。只有直连且未配置模型限制或模型元数据的 provider 才会转发 `If-None-Match` 并保留原有的 `ETag` 行为。依赖上游会话状态的请求（`previous_response_id`、`conversation`）应使用具体 provider 路由，因为 `lb` 可能在请求之间切换成员。模型别名由实际处理请求的成员按其自身配置解析。
+`GET /models`（也支持 `/v1`、`/{provider}` 以及多段客户端基础路径）与生成请求共享轮询游标，只返回选定成员的目录，不合并多个目录。只有直连且未配置模型限制或模型元数据的 provider 才会转发 `If-None-Match` 并保留原有的 `ETag` 行为。依赖上游会话状态的请求（`previous_response_id`、`conversation`）应使用具体 provider 路由，因为 `lb` 可能在请求之间切换成员。模型别名由实际处理请求的成员按其自身配置解析。
 
 每个生效配置版本原子发布自己的配置和游标。有效配置变更会从零开始新游标，在途请求继续使用旧版本；无效热加载保留上一版本。访问具体 provider 的请求不消耗 `lb` 游标。
 

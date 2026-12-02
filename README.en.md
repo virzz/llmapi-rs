@@ -161,6 +161,14 @@ Changing the selected config path requires a restart.
 All generation routes also accept `/v1`, as in `/v1/responses` and
 `/{provider}/v1/responses`.
 
+When the path in front of the endpoint has more than one segment (provider
+names never contain `/`), that prefix is treated as the client's own base path
+and selects the default provider. Clients that point their base URL at a deeper
+path therefore work unchanged: Codex requests such as
+`/backend-api/codex/v1/models` and `/backend-api/codex/v1/responses` route to
+the default provider. Only a single-segment prefix has to name a configured
+provider; otherwise the proxy still answers `404 provider not found`.
+
 `/responses` also accepts a WebSocket upgrade when the selected provider uses
 `openai-responses` or `llmapi`.
 
@@ -195,7 +203,8 @@ and fields the upstream omits are filled from the bundled default metadata.
 Configuring any alias or metadata disables the raw catalog passthrough and
 `ETag` reuse.
 
-`GET /models` and `GET /v1/models` (also under `/{provider}`) accept upstream
+`GET /models` and `GET /v1/models` (also under `/{provider}`, or under a
+multi-segment client base path such as `/backend-api/codex/v1`) accept upstream
 OpenAI `data` or Codex `models` lists and filter them by the selected
 provider's model allowlist. Codex requests (identified by
 `client_version` or a Codex User-Agent) receive `models`; other clients receive
@@ -330,7 +339,8 @@ converted body or credentials. `upstream_raw` keeps the selected member's raw
 response. Failover does not guarantee exactly-once upstream execution, and
 `idempotency-key` is not deduplicated across providers.
 
-`GET /models` (also under `/v1` and `/{provider}`) uses the same round-robin
+`GET /models` (also under `/v1`, `/{provider}`, and multi-segment client base
+paths) uses the same round-robin
 cursor and returns the selected member's catalog without merging directories.
 Only direct providers without a model restriction or model metadata forward
 `If-None-Match` and retain the existing `ETag` behavior. Model aliases are

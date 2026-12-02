@@ -388,6 +388,23 @@ impl Config {
             .ok_or_else(|| ConfigError::ProviderNotFound(name.to_string()))
     }
 
+    /// Resolve the provider of a detected route.
+    ///
+    /// Provider names never contain `/`, so a multi-segment route prefix can
+    /// only be an opaque client base path (Codex requests its model catalog at
+    /// `/backend-api/codex/models`) and selects the default provider. A
+    /// single-segment prefix must name a configured provider, so typos keep
+    /// failing instead of silently hitting the default.
+    pub fn route_provider(
+        &self,
+        provider: Option<&str>,
+    ) -> Result<(&str, &ProviderConfig), ConfigError> {
+        match provider {
+            Some(name) if name.contains('/') => self.provider(None),
+            name => self.provider(name),
+        }
+    }
+
     pub(crate) fn with_codex(mut self, available: bool) -> Self {
         if self.injects.codex && available {
             self.providers.entry("codex".into()).or_insert_with(|| {

@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+- 修复 `/{...}/models?client_version=...` 这类多段前缀请求无法被识别的问题：端点前的路径段多于一个时（provider 名不含 `/`）按客户端基础路径处理并路由到默认 provider，因此 Codex 的 `/backend-api/codex/v1/models`、`/backend-api/codex/v1/responses` 现在可用；单段前缀仍必须是已配置 provider，否则继续返回 `404 provider not found`。
+
 - 新增 `llmapi models [provider | --all | -a]`（别名 `m`），在不启动服务的情况下列出 provider 当前暴露的模型 ID，应用配置的 `models` 允许列表，并按 provider 分组输出。`--timeout` 为每个 provider 的预算；LB provider 在成员间依序故障切换并共用同一预算。
 - `set default <provider>` 改为顶层 `default <provider>`。
 - 新增 `generate-config` 命令，将包含 Chat、Responses、Messages 和负载均衡 provider 的示例配置输出到 stdout。

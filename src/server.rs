@@ -1711,6 +1711,16 @@ mod tests {
             ("/v1/models", &models, "sk-deepseek", "/v1", true),
             ("/openai/models", &models, "sk-openai", "", false),
             ("/openai/v1/models", &data, "sk-openai", "/v1", true),
+            // A multi-segment prefix is an opaque client base path (Codex uses
+            // `/backend-api/codex`) and resolves to the default provider.
+            ("/backend-api/codex/models", &data, "sk-deepseek", "", true),
+            (
+                "/backend-api/codex/v1/models",
+                &models,
+                "sk-deepseek",
+                "/v1",
+                true,
+            ),
             ("/models", &models, "sk-deepseek", "", true),
             ("/v1/models", &data, "sk-deepseek", "/v1", false),
         ] {
@@ -1771,6 +1781,21 @@ mod tests {
             );
             assert_eq!(request.body, Value::Null);
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_single_segment_provider_still_reports_not_found() {
+        let (upstream, captured) = start_upstream(json!({"data": []})).await;
+        let proxy = start_proxy(test_config(&upstream)).await;
+
+        let response = reqwest::get(format!("http://{proxy}/nope/models?client_version=1.0"))
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(value["error"]["message"], "provider not found: nope");
+        assert!(captured.lock().await.is_none());
     }
 
     #[tokio::test]

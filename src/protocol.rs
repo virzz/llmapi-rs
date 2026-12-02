@@ -17,9 +17,27 @@ pub enum UpstreamFormat {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
+    /// Provider path in front of the endpoint. It names a provider when the
+    /// configuration has one; a multi-segment path is an opaque client base
+    /// path (for example Codex's `/backend-api/codex`) and resolves to the
+    /// default provider.
     pub provider: Option<String>,
     pub input: InputFormat,
 }
+
+/// Endpoints llmapi serves, longest first so `/v1/models` wins over `/models`.
+/// A path matches when it ends with one of these suffixes, so everything in
+/// front of it is an optional provider path.
+const ENDPOINTS: [(&str, InputFormat); 8] = [
+    ("/v1/chat/completions", InputFormat::OpenAiChat),
+    ("/chat/completions", InputFormat::OpenAiChat),
+    ("/v1/responses", InputFormat::OpenAiResponses),
+    ("/responses", InputFormat::OpenAiResponses),
+    ("/v1/messages", InputFormat::AnthropicMessages),
+    ("/messages", InputFormat::AnthropicMessages),
+    ("/v1/models", InputFormat::Models),
+    ("/models", InputFormat::Models),
+];
 
 pub fn detect_route(path: &str) -> Option<Route> {
     // Clients routinely append a trailing slash; treat it as the same route.
@@ -27,33 +45,26 @@ pub fn detect_route(path: &str) -> Option<Route> {
         Some(stripped) if !stripped.is_empty() => stripped,
         _ => path,
     };
-    if let Some(input) = detect_endpoint(path) {
-        return Some(Route {
-            provider: None,
-            input,
-        });
-    }
+    let (prefix, input) = ENDPOINTS
+        .iter()
+        .find_map(|(suffix, input)| path.strip_suffix(suffix).map(|prefix| (prefix, *input)))?;
 
-    let named = path
-        .strip_prefix('/')?
-        .split_once('/')
-        .filter(|(provider, _)| !provider.is_empty() && !matches!(*provider, "." | ".."));
-    let (provider, endpoint) = named?;
-    let input = detect_endpoint(&format!("/{endpoint}"))?;
-    Some(Route {
-        provider: Some(provider.to_string()),
-        input,
-    })
-}
-
-fn detect_endpoint(path: &str) -> Option<InputFormat> {
-    match path {
-        "/chat/completions" | "/v1/chat/completions" => Some(InputFormat::OpenAiChat),
-        "/responses" | "/v1/responses" => Some(InputFormat::OpenAiResponses),
-        "/messages" | "/v1/messages" => Some(InputFormat::AnthropicMessages),
-        "/models" | "/v1/models" => Some(InputFormat::Models),
-        _ => None,
+    // Everything before the endpoint names an optional provider path. Clients
+    // may also point their base URL at a deeper path — Codex uses
+    // `/backend-api/codex/models` — so any number of leading segments is
+    // accepted here; resolution decides whether it names a provider.
+    let segments = prefix
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    if segments
+        .iter()
+        .any(|segment| matches!(*segment, "." | ".."))
+    {
+        return None;
     }
+    let provider = (!segments.is_empty()).then(|| segments.join("/"));
+    Some(Route { provider, input })
 }
 
 /// Canonical upstream endpoint.
@@ -144,7 +155,41 @@ mod tests {
 
     #[test]
     fn rejects_unknown_routes() {
-        assert_eq!(detect_route("/too/many/responses"), None);
+        assert_eq!(detect_route("/"), None);
+        assert_eq!(detect_route("/unknown"), None);
+        assert_eq!(detect_route("/responses/extra"), None);
+        assert_eq!(detect_route("/providers"), None);
+    }
+
+    #[test]
+    fn keeps_multi_segment_prefixes_as_opaque_client_base_paths() {
+        for path in [
+            "/backend-api/codex/models",
+            "/backend-api/codex/v1/models",
+            "/api/backend-api/codex/models",
+        ] {
+            let route = detect_route(path).unwrap();
+            assert_eq!(route.input, InputFormat::Models);
+            assert!(route.provider.as_deref().unwrap().contains('/'));
+        }
+        assert_eq!(
+            detect_route("/codex/models").unwrap().provider.as_deref(),
+            Some("codex")
+        );
+        assert_eq!(
+            detect_route("/backend-api/codex/responses")
+                .unwrap()
+                .provider
+                .as_deref(),
+            Some("backend-api/codex")
+        );
+        assert_eq!(
+            detect_route("/backend-api/codex/v1/responses")
+                .unwrap()
+                .provider
+                .as_deref(),
+            Some("backend-api/codex")
+        );
     }
 
     #[test]
@@ -162,6 +207,8 @@ mod tests {
         );
         assert_eq!(detect_route("/../messages"), None);
         assert_eq!(detect_route("/./responses"), None);
+        assert_eq!(detect_route("/a/../messages"), None);
+        assert_eq!(detect_route("//messages").unwrap().provider, None);
     }
 
     #[test]
