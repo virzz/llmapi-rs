@@ -843,6 +843,9 @@ async fn models_response_inner(
             );
         }
     };
+    // Every entry advertises a complete `cost` object, so a client can rely on
+    // the field without feature detection; upstream values always win.
+    changed |= models::ensure_cost(&mut value);
     if native && catalog.allowed.is_empty() && !changed && !catalog.is_customized() {
         let mut response = response(status, body, "application/json");
         copy_response_metadata_headers(&headers, response.headers_mut());
@@ -855,7 +858,7 @@ async fn models_response_inner(
         return response;
     }
     if !catalog.allowed.is_empty() {
-        models::restrict_catalog(&mut value, &catalog.allowed);
+        models::restrict_catalog(&mut value, &catalog.allowed, &catalog.aliases);
     }
     let output = match models::for_client(value, codex_client) {
         Ok(output) => output,

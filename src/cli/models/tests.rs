@@ -49,7 +49,15 @@ async fn fetch_models_lists_aliases_and_keeps_allow_list() {
     let models = fetch_models(&client, &config, None, Duration::from_secs(5))
         .await
         .unwrap();
-    assert_eq!(models, vec!["fast"]);
+    assert_eq!(models, vec!["fast", "orphan"]);
+
+    // The allow-list only names the model an alias resolves to: the alias stays
+    // because generation accepts it either way.
+    config.models = vec!["alpha".into()];
+    let models = fetch_models(&client, &config, None, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(models, vec!["alpha", "fast", "orphan"]);
 }
 
 #[tokio::test]

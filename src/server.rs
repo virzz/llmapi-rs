@@ -684,6 +684,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_catalog_keeps_aliases_the_allow_list_does_not_name() {
+        let (upstream, _) = start_upstream(json!({
+            "object": "list",
+            "data": [{"id": "upstream-model", "object": "model", "owned_by": "test"}]
+        }))
+        .await;
+        let mut config = test_config(&upstream);
+        {
+            let upstream = config
+                .providers
+                .get_mut("deepseek")
+                .unwrap()
+                .as_upstream_mut()
+                .unwrap();
+            upstream.models = vec!["upstream-model".into()];
+            upstream
+                .model_aliases
+                .insert("fast".into(), "upstream-model".into());
+            upstream
+                .model_aliases
+                .insert("orphan".into(), "missing-model".into());
+        }
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+
+        // A configured alias is always accepted for generation, so it must be
+        // advertised as its own model item in both client shapes.
+        let data: Value = client
+            .get(format!("http://{proxy}/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ids: Vec<&str> = data["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["upstream-model", "fast", "orphan"]);
+
+        let models: Value = client
+            .get(format!("http://{proxy}/models?client_version=0.173.0"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let slugs: Vec<&str> = models["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["upstream-model", "fast", "orphan"]);
+    }
+
+    #[tokio::test]
     async fn model_catalog_applies_metadata_without_an_alias() {
         let (upstream, _) = start_upstream(json!({
             "object": "list",
@@ -1533,7 +1594,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(received, catalog);
+        assert_eq!(received, with_cost(catalog.clone()));
     }
 
     #[tokio::test]
@@ -1690,6 +1751,23 @@ mod tests {
         assert!(!headers.contains_key("x-api-key"));
     }
 
+    fn cost_placeholder() -> Value {
+        json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0})
+    }
+
+    /// Expected catalog: the upstream payload plus the cost placeholder every
+    /// entry now advertises.
+    fn with_cost(mut payload: Value) -> Value {
+        for list in ["data", "models"] {
+            if let Some(entries) = payload.get_mut(list).and_then(Value::as_array_mut) {
+                for entry in entries {
+                    entry["cost"] = cost_placeholder();
+                }
+            }
+        }
+        payload
+    }
+
     #[tokio::test]
     async fn model_routes_return_client_response_shape() {
         let data = json!({
@@ -1749,16 +1827,19 @@ mod tests {
                 assert_eq!(output["models"][0]["slug"], "gpt-6-sol");
                 assert!(output.get("data").is_none());
                 if payload.get("models").is_some() {
-                    assert_eq!(output, *payload);
+                    assert_eq!(output, with_cost(payload.clone()));
                 } else {
                     assert_eq!(output["models"][0]["base_instructions"], "");
+                    assert_eq!(output["models"][0]["cost"], cost_placeholder());
                 }
             } else {
                 assert_eq!(output["object"], "list");
                 assert_eq!(output["data"][0]["id"], "gpt-6-sol");
                 assert!(output.get("models").is_none());
                 if payload.get("data").is_some() {
-                    assert_eq!(output, *payload);
+                    assert_eq!(output, with_cost(payload.clone()));
+                } else {
+                    assert_eq!(output["data"][0]["cost"], cost_placeholder());
                 }
             }
             let request = captured.lock().await;

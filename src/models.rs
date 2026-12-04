@@ -17,16 +17,61 @@ pub fn is_codex_client(headers: &HeaderMap, query: Option<&str>) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().starts_with("codex"))
 }
 
-pub fn restrict_catalog(value: &mut Value, models: &[String]) {
+/// Keep only the models the provider allows.
+///
+/// A configured alias is always kept, mirroring `ProviderConfig::allows_model`:
+/// an alias is an explicit opt-in that stays usable for generation even when
+/// the allow-list names neither it nor the model it resolves to, so hiding it
+/// would advertise a smaller catalog than the proxy actually accepts.
+pub fn restrict_catalog(value: &mut Value, models: &[String], aliases: &BTreeMap<String, String>) {
     for (list, id) in [("data", "id"), ("models", "slug")] {
         if let Some(entries) = value.get_mut(list).and_then(Value::as_array_mut) {
             entries.retain(|entry| {
-                entry[id]
-                    .as_str()
-                    .is_some_and(|id| models.iter().any(|allowed| allowed == id))
+                entry[id].as_str().is_some_and(|id| {
+                    aliases.contains_key(id) || models.iter().any(|allowed| allowed == id)
+                })
             });
         }
     }
+}
+
+/// Price fields every catalog entry advertises. llmapi has no price data of
+/// its own, so fields the upstream (or a bundled card) does not provide are
+/// zero, letting a client read `cost.input` without feature detection.
+const COST_FIELDS: [&str; 4] = ["input", "output", "cacheRead", "cacheWrite"];
+
+/// Ensure every catalog entry carries a complete `cost` object. Upstream and
+/// bundled values win; only missing fields are filled with `0`. Returns
+/// whether the catalog changed.
+pub fn ensure_cost(value: &mut Value) -> bool {
+    let mut changed = false;
+    for list in ["data", "models"] {
+        let Some(entries) = value.get_mut(list).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in entries.iter_mut() {
+            let Some(object) = entry.as_object_mut() else {
+                continue;
+            };
+            let cost = object.entry("cost").or_insert_with(|| json!({}));
+            if cost.is_null() {
+                *cost = json!({});
+                changed = true;
+            }
+            // An upstream that sends a non-object here owns that shape; leave
+            // it alone instead of overwriting its value.
+            let Some(cost) = cost.as_object_mut() else {
+                continue;
+            };
+            for field in COST_FIELDS {
+                if cost.get(field).is_none_or(Value::is_null) {
+                    cost.insert(field.into(), json!(0));
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// Client-facing catalog overrides derived from a provider configuration.
@@ -711,6 +756,7 @@ fn to_api_model(value: &Value) -> Result<Value, &'static str> {
         "input_modalities",
         "output_modalities",
         "api_capabilities",
+        "cost",
         "reasoning",
     ] {
         if let Some(field_value) = value.get(field) {
@@ -797,6 +843,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ensure_cost_fills_missing_price_fields() {
+        let mut value = json!({
+            "data": [
+                {"id": "plain"},
+                {"id": "priced", "cost": {"input": 0.5}},
+                {"id": "nulled", "cost": null},
+                {"id": "foreign", "cost": "free"},
+            ],
+            "models": [{"slug": "codex-plain"}],
+        });
+        assert!(ensure_cost(&mut value));
+
+        let find = |id: &str| {
+            value["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == id)
+                .unwrap()
+        };
+        let zeros = json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0});
+        assert_eq!(find("plain")["cost"], zeros);
+        assert_eq!(find("nulled")["cost"], zeros);
+        assert_eq!(
+            find("priced")["cost"],
+            json!({"input": 0.5, "output": 0, "cacheRead": 0, "cacheWrite": 0})
+        );
+        // A non-object `cost` belongs to the upstream; do not replace it.
+        assert_eq!(find("foreign")["cost"], "free");
+        assert_eq!(value["models"][0]["cost"], zeros);
+
+        // A catalog that already carries every field is left untouched.
+        let mut complete = json!({
+            "models": [{"slug": "priced", "cost": {"input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4}}]
+        });
+        assert!(!ensure_cost(&mut complete));
+    }
+
+    #[test]
     fn customizes_catalog_with_aliases_and_model_metadata() {
         let mut value = json!({"data": [{"id": "upstream", "context_window": 1000}]});
         let options = CatalogOptions {
@@ -825,14 +910,50 @@ mod tests {
         assert_eq!(alias["input_modalities"], json!(["text", "image"]));
         assert_eq!(find("orphan")["owned_by"], "llmapi");
 
-        restrict_catalog(&mut value, &["fast".to_string()]);
+        restrict_catalog(&mut value, &["fast".to_string()], &options.aliases);
         let ids: Vec<&str> = value["data"]
             .as_array()
             .unwrap()
             .iter()
             .map(|entry| entry["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["fast"]);
+        // `upstream` is not allowed; both configured aliases stay.
+        assert_eq!(ids, ["fast", "orphan"]);
+
+        // A configured alias stays in the catalog when the allow-list names
+        // only the model it resolves to: generation accepts the alias either
+        // way, so the catalog must advertise it.
+        let mut value = json!({"data": [{"id": "upstream"}]});
+        customize_catalog(&mut value, &options).unwrap();
+        restrict_catalog(&mut value, &["upstream".to_string()], &options.aliases);
+        let ids: Vec<&str> = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["upstream", "fast", "orphan"]);
+    }
+
+    #[test]
+    fn restrict_catalog_drops_bundled_aliases_the_provider_does_not_accept() {
+        // Bundled aliases are not configured aliases: `allows_model` rejects
+        // them unless the allow-list names them.
+        let mut value = json!({"data": [{"id": "deepseek-flash"}]});
+        let options = CatalogOptions::default();
+        customize_catalog(&mut value, &options).unwrap();
+        restrict_catalog(
+            &mut value,
+            &["deepseek-flash".to_string()],
+            &options.aliases,
+        );
+        let ids: Vec<&str> = value["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["deepseek-flash"]);
     }
 
     #[test]

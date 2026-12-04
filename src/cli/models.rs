@@ -187,7 +187,13 @@ async fn collect_models(
         }
     }
     if !upstream.models.is_empty() {
-        ids.retain(|id| upstream.models.iter().any(|allowed| allowed == id));
+        // A configured alias is an explicit opt-in that generation accepts even
+        // when the allow-list names neither it nor its target, so keep it here
+        // too; `/models` applies the same rule.
+        ids.retain(|id| {
+            upstream.model_aliases.contains_key(id)
+                || upstream.models.iter().any(|allowed| allowed == id)
+        });
     }
     Ok(ids)
 }

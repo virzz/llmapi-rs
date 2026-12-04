@@ -75,7 +75,8 @@ failure classification as request routing.
 starting the server. It uses the provider named by the argument, or the
 configured default when omitted; `--all` or `-a` lists every provider. The
 command requests `GET /models` and applies the provider's configured `models`
-allow-list. Aliases defined in `alias` are listed as well. It groups
+allow-list. Aliases defined in `alias` are listed as well, and they are exempt
+from the allow-list filter, matching `/models`. It groups
 output by provider: each provider gets its own
 heading section and its models are listed in a single column. It exits with a
 non-zero status on failure. For a load-balancer provider, `models` tries members
@@ -196,12 +197,21 @@ When a client requests an alias, the proxy replaces the request body's `model`
 with the upstream model ID before forwarding. This also applies to WebSocket
 requests and load-balanced member requests. The `models` allow-list accepts the
 requested name, the resolved upstream model ID, and any alias defined in the
-configuration. `contextWindow`, `maxTokens`, `input`, and `reasoning`
+configuration. A configured alias always appears as its own model item in
+`/models` and in the `models` command, even when the allow-list only names the
+model it points at, because generation accepts configured aliases either way;
+bundled aliases (such as `deepseek-chat`) get no such exemption and disappear
+when the allow-list omits them. `contextWindow`, `maxTokens`, `input`, and `reasoning`
 override `context_window`, `max_output_tokens`, `input_modalities`, and
 `reasoning` in the `/models` catalog; unset fields keep the upstream value,
 and fields the upstream omits are filled from the bundled default metadata.
 Configuring any alias or metadata disables the raw catalog passthrough and
-`ETag` reuse.
+`ETag` reuse. Every catalog entry carries a `cost` object (`input`, `output`,
+`cacheRead`, `cacheWrite`): values the upstream or the bundled metadata
+provides are kept, missing ones become `0`, so a client can read unit prices
+without feature-detecting. Because the catalog is always completed, `/models`
+usually no longer reuses the upstream `ETag`; it passes the catalog through
+unchanged only when the upstream already carries complete `cost` data.
 
 `GET /models` and `GET /v1/models` (also under `/{provider}`, or under a
 multi-segment client base path such as `/backend-api/codex/v1`) accept upstream
@@ -342,7 +352,8 @@ response. Failover does not guarantee exactly-once upstream execution, and
 `GET /models` (also under `/v1`, `/{provider}`, and multi-segment client base
 paths) uses the same round-robin
 cursor and returns the selected member's catalog without merging directories.
-Only direct providers without a model restriction or model metadata forward
+Only direct providers without a model restriction or model metadata whose
+upstream catalog already carries complete `cost` data forward
 `If-None-Match` and retain the existing `ETag` behavior. Model aliases are
 resolved by the member that actually handles the request, using that member's
 configuration.

@@ -4,6 +4,10 @@
 
 ## [未发布]
 
+- `/models` 目录中每个模型条目新增 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite`）：上游或内置元数据提供的值保留，缺失字段补 `0`；两种客户端形状与别名条目同样带上该字段。因为目录总会被补齐，`/models` 一般不再复用上游 `ETag`。
+
+- `/models` 与 `llmapi models` 始终把配置的别名作为单独的模型条目列出：即使 `models` 允许列表只点名了别名指向的模型，别名也不再被过滤掉（生成请求本来就会放行配置别名）；内置别名不具备该豁免。
+
 - 修复 `/{...}/models?client_version=...` 这类多段前缀请求无法被识别的问题：端点前的路径段多于一个时（provider 名不含 `/`）按客户端基础路径处理并路由到默认 provider，因此 Codex 的 `/backend-api/codex/v1/models`、`/backend-api/codex/v1/responses` 现在可用；单段前缀仍必须是已配置 provider，否则继续返回 `404 provider not found`。
 
 - 新增 `llmapi models [provider | --all | -a]`（别名 `m`），在不启动服务的情况下列出 provider 当前暴露的模型 ID，应用配置的 `models` 允许列表，并按 provider 分组输出。`--timeout` 为每个 provider 的预算；LB provider 在成员间依序故障切换并共用同一预算。
