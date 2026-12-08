@@ -180,16 +180,25 @@ WebSocket requests that violate the restriction close the connection.
 `check --model` also honors the list.
 
 A concrete provider can also define model aliases and override catalog
-metadata:
+metadata. `contextWindow`, `maxTokens`, `input`, and `reasoning` are
+provider-wide defaults that apply to every model the provider serves, while the
+`metadata` table overrides them per model ID — the right tool when one provider
+serves models with different limits:
 
 ```toml
 [providers.deepseek]
 type = "chat"
 baseurl = "https://api.deepseek.com/v1"
 alias = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
-contextWindow = 128000
+contextWindow = 128000      # defaults for models without their own card
 maxTokens = 8192
 input = ["text"]
+reasoning = true
+
+[providers.deepseek.metadata.deepseek-reasoner]
+contextWindow = 64000       # this model only; wins over the provider-wide value
+maxTokens = 16384
+input = ["text", "image"]
 reasoning = true
 ```
 
@@ -203,8 +212,12 @@ model it points at, because generation accepts configured aliases either way;
 bundled aliases (such as `deepseek-chat`) get no such exemption and disappear
 when the allow-list omits them. `contextWindow`, `maxTokens`, `input`, and `reasoning`
 override `context_window`, `max_output_tokens`, `input_modalities`, and
-`reasoning` in the `/models` catalog; unset fields keep the upstream value,
-and fields the upstream omits are filled from the bundled default metadata.
+`reasoning` in the `/models` catalog, and `metadata.<model-id>` overrides the
+same fields for one model ID. A field a per-model card leaves unset falls back
+to the provider-wide value, and alias entries (configured or bundled, such as
+`deepseek-chat`) inherit the card of the model they point at. Overrides only
+touch the fields they name, unset fields keep the upstream value, and fields the
+upstream omits are filled from the bundled default metadata.
 Configuring any alias or metadata disables the raw catalog passthrough and
 `ETag` reuse. Every catalog entry carries a `cost` object (`input`, `output`,
 `cacheRead`, `cacheWrite`): values the upstream or the bundled metadata

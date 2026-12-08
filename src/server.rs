@@ -745,6 +745,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_catalog_applies_per_model_metadata() {
+        let (upstream, _) = start_upstream(json!({
+            "object": "list",
+            "data": [
+                {"id": "large-model", "object": "model", "owned_by": "test"},
+                {"id": "small-model", "object": "model", "owned_by": "test"},
+            ]
+        }))
+        .await;
+        let mut config = test_config(&upstream);
+        {
+            let upstream = config
+                .providers
+                .get_mut("deepseek")
+                .unwrap()
+                .as_upstream_mut()
+                .unwrap();
+            upstream.context_window = Some(8192);
+            upstream.max_tokens = Some(1024);
+            upstream.model_metadata.insert(
+                "large-model".into(),
+                crate::config::ModelMetadata {
+                    context_window: Some(200_000),
+                    max_tokens: Some(32_768),
+                    input: vec!["text".into(), "image".into()],
+                    reasoning: Some(true),
+                },
+            );
+        }
+        let proxy = start_proxy(config).await;
+
+        let value: Value = reqwest::Client::new()
+            .get(format!("http://{proxy}/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let entries = value["data"].as_array().unwrap();
+        let find = |id: &str| entries.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(find("large-model")["context_window"], 200_000);
+        assert_eq!(find("large-model")["max_output_tokens"], 32_768);
+        assert_eq!(
+            find("large-model")["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(find("large-model")["reasoning"], true);
+        // A model without its own card keeps the provider-wide values.
+        assert_eq!(find("small-model")["context_window"], 8192);
+        assert_eq!(find("small-model")["max_output_tokens"], 1024);
+    }
+
+    #[tokio::test]
     async fn model_catalog_applies_metadata_without_an_alias() {
         let (upstream, _) = start_upstream(json!({
             "object": "list",

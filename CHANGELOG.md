@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+- 模型目录元数据新增按模型生效的 `metadata.<model-id>` 表（`contextWindow`、`maxTokens`、`input`、`reasoning`）：一个 provider 提供不同规格模型时可分别描述，未设置的字段回落到 provider 级取值，配置别名与内置别名继承其指向模型的 `metadata`；provider 级字段保留为默认值。当配置与上游目录已提供完整的上下文窗口和输出 token 上限时，该模型不再触发 OpenRouter 元数据查询。
+
 - `/models` 目录中每个模型条目新增 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite`）：上游或内置元数据提供的值保留，缺失字段补 `0`；两种客户端形状与别名条目同样带上该字段。因为目录总会被补齐，`/models` 一般不再复用上游 `ETag`。
 
 - `/models` 与 `llmapi models` 始终把配置的别名作为单独的模型条目列出：即使 `models` 允许列表只点名了别名指向的模型，别名也不再被过滤掉（生成请求本来就会放行配置别名）；内置别名不具备该豁免。

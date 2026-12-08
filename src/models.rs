@@ -7,6 +7,8 @@ use axum::http::{HeaderMap, header};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 
+use crate::config::ModelMetadata;
+
 pub fn is_codex_client(headers: &HeaderMap, query: Option<&str>) -> bool {
     query.is_some_and(|query| {
         url::form_urlencoded::parse(query.as_bytes())
@@ -82,10 +84,15 @@ pub struct CatalogOptions {
     /// (for example `openai` versus `openai-codex`).
     pub provider: Option<String>,
     pub aliases: BTreeMap<String, String>,
+    /// Provider-wide card overrides: they apply to every model the catalog
+    /// lists and act as defaults for [`Self::metadata`].
     pub context_window: Option<u32>,
     pub max_tokens: Option<u32>,
     pub input: Vec<String>,
     pub reasoning: Option<bool>,
+    /// Per-model card overrides keyed by client-facing model ID. They win over
+    /// the provider-wide fields above.
+    pub metadata: BTreeMap<String, ModelMetadata>,
 }
 
 /// A model that needs metadata from OpenRouter because it has no bundled
@@ -104,6 +111,35 @@ impl CatalogOptions {
             || self.max_tokens.is_some()
             || !self.input.is_empty()
             || self.reasoning.is_some()
+            || !self.metadata.is_empty()
+    }
+
+    /// Card overrides that apply to one model ID. An alias resolves to the
+    /// metadata of the model it points at, and so does a bundled alias such as
+    /// `deepseek-chat`.
+    fn metadata_for(&self, id: &str) -> Option<&ModelMetadata> {
+        if let Some(metadata) = self.metadata.get(id) {
+            return Some(metadata);
+        }
+        let target = self.aliases.get(id).map(String::as_str).unwrap_or(id);
+        self.metadata.get(target).or_else(|| {
+            bundled_target(target, self.provider.as_deref())
+                .and_then(|target| self.metadata.get(target))
+        })
+    }
+
+    /// Context window and output limit configuration will report for a model,
+    /// whether or not the upstream catalog describes them.
+    fn configured_limits(&self, id: &str) -> (Option<u32>, Option<u32>) {
+        let metadata = self.metadata_for(id);
+        (
+            metadata
+                .and_then(|metadata| metadata.context_window)
+                .or(self.context_window),
+            metadata
+                .and_then(|metadata| metadata.max_tokens)
+                .or(self.max_tokens),
+        )
     }
 }
 
@@ -127,9 +163,15 @@ pub fn external_models(value: &Value, options: &CatalogOptions) -> Vec<ExternalM
             if model_defaults(id, options.provider.as_deref()).is_some() {
                 continue;
             }
-            let complete = ["context_window", "max_output_tokens"]
-                .iter()
-                .all(|field| entry.get(*field).is_some_and(|value| !value.is_null()));
+            let (configured_context_window, configured_max_tokens) = options.configured_limits(id);
+            let complete = [
+                ("context_window", configured_context_window),
+                ("max_output_tokens", configured_max_tokens),
+            ]
+            .iter()
+            .all(|(field, configured)| {
+                configured.is_some() || entry.get(*field).is_some_and(|value| !value.is_null())
+            });
             if complete || !seen.insert(id.to_string()) {
                 continue;
             }
@@ -210,7 +252,7 @@ pub fn customize_catalog(
         };
         for entry in entries.iter_mut() {
             changed |= merge_entry_defaults(entry, &options.aliases, options.provider.as_deref())?;
-            changed |= apply_metadata(entry, options);
+            changed |= apply_metadata(entry, id, options);
         }
         changed |= expose_bundled_aliases(entries, id, options);
         for (alias, target) in &options.aliases {
@@ -239,7 +281,7 @@ pub fn customize_catalog(
             object.entry("created").or_insert_with(|| json!(0));
             object.entry("owned_by").or_insert_with(|| json!("llmapi"));
             merge_entry_defaults(&mut entry, &options.aliases, options.provider.as_deref())?;
-            apply_metadata(&mut entry, options);
+            apply_metadata(&mut entry, id, options);
             entries.push(entry);
             changed = true;
         }
@@ -310,7 +352,7 @@ fn expose_bundled_aliases(entries: &mut Vec<Value>, key: &str, options: &Catalog
                 }
             }
             entry["name"] = json!(name);
-            apply_metadata(&mut entry, options);
+            apply_metadata(&mut entry, key, options);
             additions.push(entry);
         }
     }
@@ -379,6 +421,14 @@ fn merge_card_fields(object: &mut Map<String, Value>, card: &Map<String, Value>)
     changed
 }
 
+/// The model a bundled alias points at, when the ID belongs to a bundled
+/// card's `alias` map (for example `deepseek-chat` → `deepseek-flash`).
+fn bundled_target(id: &str, provider: Option<&str>) -> Option<&'static str> {
+    let card = model_defaults(id, provider)?;
+    let target = card.get("id").and_then(Value::as_str)?;
+    (target != id).then_some(target)
+}
+
 fn model_defaults(id: &str, provider: Option<&str>) -> Option<&'static Map<String, Value>> {
     let models = defaults_document().get("models")?.as_array()?;
     models
@@ -414,33 +464,53 @@ fn defaults_document() -> &'static Value {
     })
 }
 
-fn apply_metadata(entry: &mut Value, options: &CatalogOptions) -> bool {
+fn apply_metadata(entry: &mut Value, key: &str, options: &CatalogOptions) -> bool {
     let Some(object) = entry.as_object_mut() else {
         return false;
     };
+    // Per-model overrides win over the provider-wide ones.
+    // A bundled card can add its canonical `id` to a Codex entry, but that
+    // entry's client-facing identity is still its `slug`.
+    let metadata = object
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|id| options.metadata_for(id));
+    let context_window = metadata
+        .and_then(|metadata| metadata.context_window)
+        .or(options.context_window);
+    let max_tokens = metadata
+        .and_then(|metadata| metadata.max_tokens)
+        .or(options.max_tokens);
+    let input = metadata
+        .map(|metadata| metadata.input.as_slice())
+        .filter(|input| !input.is_empty())
+        .unwrap_or(options.input.as_slice());
+    let reasoning = metadata
+        .and_then(|metadata| metadata.reasoning)
+        .or(options.reasoning);
     let mut changed = false;
-    if let Some(context_window) = options.context_window {
+    if let Some(context_window) = context_window {
         let value = json!(context_window);
         if object.get("context_window") != Some(&value) {
             object.insert("context_window".into(), value);
             changed = true;
         }
     }
-    if let Some(max_tokens) = options.max_tokens {
+    if let Some(max_tokens) = max_tokens {
         let value = json!(max_tokens);
         if object.get("max_output_tokens") != Some(&value) {
             object.insert("max_output_tokens".into(), value);
             changed = true;
         }
     }
-    if !options.input.is_empty() {
-        let value = json!(options.input);
+    if !input.is_empty() {
+        let value = json!(input);
         if object.get("input_modalities") != Some(&value) {
             object.insert("input_modalities".into(), value);
             changed = true;
         }
     }
-    if let Some(reasoning) = options.reasoning {
+    if let Some(reasoning) = reasoning {
         let value = json!(reasoning);
         if object.get("reasoning") != Some(&value) {
             object.insert("reasoning".into(), value);
@@ -879,6 +949,220 @@ mod tests {
             "models": [{"slug": "priced", "cost": {"input": 1, "output": 2, "cacheRead": 3, "cacheWrite": 4}}]
         });
         assert!(!ensure_cost(&mut complete));
+    }
+
+    #[test]
+    fn per_model_metadata_overrides_provider_wide_fields() {
+        let mut value = json!({"data": [{"id": "large"}, {"id": "small"}, {"id": "plain"}]});
+        let options = CatalogOptions {
+            context_window: Some(8192),
+            max_tokens: Some(1024),
+            input: vec!["text".into()],
+            reasoning: Some(false),
+            aliases: BTreeMap::from([("fast".into(), "large".into())]),
+            metadata: BTreeMap::from([
+                (
+                    "large".into(),
+                    ModelMetadata {
+                        context_window: Some(200_000),
+                        max_tokens: Some(32_768),
+                        input: vec!["text".into(), "image".into()],
+                        reasoning: Some(true),
+                    },
+                ),
+                (
+                    "small".into(),
+                    ModelMetadata {
+                        max_tokens: Some(2048),
+                        ..ModelMetadata::default()
+                    },
+                ),
+            ]),
+            ..CatalogOptions::default()
+        };
+        customize_catalog(&mut value, &options).unwrap();
+
+        let entries = value["data"].as_array().unwrap();
+        let find = |id: &str| entries.iter().find(|entry| entry["id"] == id).unwrap();
+        // The per-model card wins on every field it sets.
+        assert_eq!(find("large")["context_window"], 200_000);
+        assert_eq!(find("large")["max_output_tokens"], 32_768);
+        assert_eq!(find("large")["input_modalities"], json!(["text", "image"]));
+        assert_eq!(find("large")["reasoning"], true);
+        // Fields a per-model card leaves unset keep the provider-wide value.
+        assert_eq!(find("small")["max_output_tokens"], 2048);
+        assert_eq!(find("small")["context_window"], 8192);
+        assert_eq!(find("small")["input_modalities"], json!(["text"]));
+        assert_eq!(find("small")["reasoning"], false);
+        // Models without a card use the provider-wide values only.
+        assert_eq!(find("plain")["context_window"], 8192);
+        assert_eq!(find("plain")["max_output_tokens"], 1024);
+        // A configured alias inherits the card of the model it points at.
+        assert_eq!(find("fast")["context_window"], 200_000);
+        assert_eq!(find("fast")["max_output_tokens"], 32_768);
+    }
+
+    #[test]
+    fn per_model_metadata_reaches_bundled_alias_entries() {
+        let mut value = json!({"data": [{"id": "deepseek-flash"}]});
+        let options = CatalogOptions {
+            metadata: BTreeMap::from([(
+                "deepseek-flash".into(),
+                ModelMetadata {
+                    context_window: Some(65_536),
+                    max_tokens: Some(4096),
+                    ..ModelMetadata::default()
+                },
+            )]),
+            ..CatalogOptions::default()
+        };
+        customize_catalog(&mut value, &options).unwrap();
+
+        let entries = value["data"].as_array().unwrap();
+        let alias = entries
+            .iter()
+            .find(|entry| entry["id"] == "deepseek-chat")
+            .expect("bundled alias entry");
+        assert_eq!(alias["context_window"], 65_536);
+        assert_eq!(alias["max_output_tokens"], 4096);
+        let target = entries
+            .iter()
+            .find(|entry| entry["id"] == "deepseek-flash")
+            .unwrap();
+        assert_eq!(target["context_window"], 65_536);
+        assert_eq!(target["max_output_tokens"], 4096);
+    }
+
+    #[test]
+    fn per_model_metadata_uses_the_codex_slug_for_alias_overrides() {
+        let options = CatalogOptions {
+            aliases: BTreeMap::from([("fast".into(), "deepseek-flash".into())]),
+            metadata: BTreeMap::from([
+                (
+                    "deepseek-flash".into(),
+                    ModelMetadata {
+                        context_window: Some(65_536),
+                        max_tokens: Some(4096),
+                        input: vec!["text".into(), "image".into()],
+                        reasoning: Some(true),
+                    },
+                ),
+                (
+                    "deepseek-chat".into(),
+                    ModelMetadata {
+                        context_window: Some(8192),
+                        max_tokens: Some(1024),
+                        input: vec!["text".into()],
+                        reasoning: Some(false),
+                    },
+                ),
+                (
+                    "fast".into(),
+                    ModelMetadata {
+                        context_window: Some(16_384),
+                        max_tokens: Some(2048),
+                        input: vec!["text".into()],
+                        reasoning: Some(false),
+                    },
+                ),
+            ]),
+            ..CatalogOptions::default()
+        };
+        for upstream_lists_aliases in [true, false] {
+            let mut value = json!({"models": [{"slug": "deepseek-flash"}]});
+            if upstream_lists_aliases {
+                value["models"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend([json!({"slug": "deepseek-chat"}), json!({"slug": "fast"})]);
+            }
+            // Also check a second pass after bundled cards have supplied
+            // canonical `id` fields to entries identified by their `slug`.
+            for _ in 0..2 {
+                customize_catalog(&mut value, &options).unwrap();
+                let entries = value["models"].as_array().unwrap();
+                for (slug, context, output, input, reasoning) in [
+                    (
+                        "deepseek-flash",
+                        65_536,
+                        4096,
+                        json!(["text", "image"]),
+                        true,
+                    ),
+                    ("deepseek-chat", 8192, 1024, json!(["text"]), false),
+                    ("fast", 16_384, 2048, json!(["text"]), false),
+                ] {
+                    let entry = entries.iter().find(|entry| entry["slug"] == slug).unwrap();
+                    assert_eq!(entry["context_window"], context, "{slug}");
+                    assert_eq!(entry["max_output_tokens"], output, "{slug}");
+                    assert_eq!(entry["input_modalities"], input, "{slug}");
+                    assert_eq!(entry["reasoning"], reasoning, "{slug}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn per_model_metadata_follows_configured_aliases_to_bundled_aliases() {
+        let options = CatalogOptions {
+            aliases: BTreeMap::from([("fast".into(), "deepseek-chat".into())]),
+            context_window: Some(8192),
+            max_tokens: Some(1024),
+            input: vec!["text".into()],
+            reasoning: Some(false),
+            metadata: BTreeMap::from([(
+                "deepseek-flash".into(),
+                ModelMetadata {
+                    context_window: Some(65_536),
+                    max_tokens: Some(4096),
+                    input: vec!["text".into(), "image".into()],
+                    reasoning: Some(true),
+                },
+            )]),
+            ..CatalogOptions::default()
+        };
+        for (list, key) in [("data", "id"), ("models", "slug")] {
+            for upstream_model in ["deepseek-flash", "deepseek-chat", "other"] {
+                let mut value = json!({list: [{key: upstream_model}]});
+                customize_catalog(&mut value, &options).unwrap();
+                let alias = value[list]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry[key] == "fast")
+                    .unwrap();
+                assert_eq!(alias["context_window"], 65_536, "{list}: {upstream_model}");
+                assert_eq!(alias["max_output_tokens"], 4096);
+                assert_eq!(alias["input_modalities"], json!(["text", "image"]));
+                assert_eq!(alias["reasoning"], true);
+            }
+        }
+    }
+
+    #[test]
+    fn configured_limits_skip_openrouter_lookups() {
+        let value = json!({"data": [{"id": "mythos-9", "owned_by": "acme"}]});
+        assert_eq!(external_models(&value, &CatalogOptions::default()).len(), 1);
+        for options in [
+            CatalogOptions {
+                metadata: BTreeMap::from([(
+                    "mythos-9".into(),
+                    ModelMetadata {
+                        context_window: Some(1000),
+                        max_tokens: Some(100),
+                        ..ModelMetadata::default()
+                    },
+                )]),
+                ..CatalogOptions::default()
+            },
+            CatalogOptions {
+                context_window: Some(1000),
+                max_tokens: Some(100),
+                ..CatalogOptions::default()
+            },
+        ] {
+            assert!(external_models(&value, &options).is_empty());
+        }
     }
 
     #[test]

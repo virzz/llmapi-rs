@@ -902,6 +902,7 @@ fn catalog_options(upstream: &UpstreamConfig) -> models::CatalogOptions {
         max_tokens: upstream.max_tokens,
         input: upstream.input.clone(),
         reasoning: upstream.reasoning,
+        metadata: upstream.model_metadata.clone(),
     }
 }
 
