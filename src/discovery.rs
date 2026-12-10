@@ -1,9 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    net::Ipv4Addr,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::Ipv4Addr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{StreamExt, stream};
@@ -53,7 +48,7 @@ impl Discovery {
             let mut stored = Config::load_for_update(path)?;
             if stored.instance_id.is_none() {
                 stored.instance_id = Some(uuid::Uuid::new_v4().to_string());
-                save_atomic(&stored, path)?;
+                stored.save(path)?;
             }
             config.instance_id = stored.instance_id;
         } else if config.instance_id.is_none() {
@@ -152,7 +147,7 @@ impl Discovery {
             if current.base_url != base_url || current.instance_id.as_ref() != Some(&id) {
                 current.base_url = base_url.clone();
                 current.instance_id = Some(id.clone());
-                save_atomic(&latest, path)?;
+                latest.save(path)?;
             }
         }
         let mut bindings = self.bindings.lock().await;
@@ -245,42 +240,6 @@ pub(crate) fn relocate(request: &str, base: &str) -> Result<String> {
         .set_password(None)
         .map_err(|()| anyhow::anyhow!("invalid discovery base"))?;
     Ok(relocated.to_string())
-}
-
-fn save_atomic(config: &Config, path: &Path) -> Result<()> {
-    // `file_stem`/`extension` are `None` for paths such as `/etc/llmapi`, so
-    // build the temporary name defensively instead of panicking.
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "config".to_owned());
-    let extension = path
-        .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()))
-        .unwrap_or_default();
-    let temporary = path.with_file_name(format!(".{stem}.{}{extension}", uuid::Uuid::new_v4()));
-    let result = (|| {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        match std::fs::metadata(path) {
-            Ok(metadata) => file.set_permissions(metadata.permissions())?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        drop(file);
-        config.save(&temporary)?;
-        std::fs::rename(&temporary, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
 }
 
 #[cfg(test)]
