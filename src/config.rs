@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -212,7 +213,13 @@ pub enum Provider {
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("read config: {0}")]
-    Read(#[from] std::io::Error),
+    Read(#[from] io::Error),
+    #[error("write config `{path}`: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("parse yaml config: {0}")]
     Yaml(#[from] serde_yaml::Error),
     #[error("parse toml config: {0}")]
@@ -284,6 +291,32 @@ impl Default for Config {
     }
 }
 
+/// Write privately to a sibling and publish the complete file in one rename.
+fn write_config(path: &Path, body: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let permissions = match fs::metadata(path) {
+        Ok(metadata) => Some(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
+    // NamedTempFile creates a private file on Unix and removes it on failure.
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(body)?;
+    if let Some(permissions) = permissions {
+        // Keep deliberate permissions on existing files, but only after the
+        // full config has been written to the private temporary file.
+        temporary.as_file().set_permissions(permissions)?;
+    }
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 impl Config {
     pub fn api_key(&self) -> Result<Option<String>, ConfigError> {
         let Some(configured) = &self.api_key else {
@@ -339,29 +372,10 @@ impl Config {
             Some(ext) => return Err(ConfigError::UnsupportedExtension(ext.to_string())),
             None => return Err(ConfigError::UnsupportedExtension(String::new())),
         };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // Write to a sibling file and rename so a crash never leaves a
-        // truncated configuration behind.
-        let stem = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config".to_owned());
-        let extension = path
-            .extension()
-            .map(|extension| format!(".{}", extension.to_string_lossy()))
-            .unwrap_or_default();
-        let temporary = path.with_file_name(format!(".{stem}.{}{extension}", uuid::Uuid::new_v4()));
-        let result = (|| {
-            fs::write(&temporary, body)?;
-            fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        write_config(path, body.as_bytes()).map_err(|source| ConfigError::Write {
+            path: path.to_owned(),
+            source,
+        })
     }
 
     pub fn add_provider(
@@ -1209,6 +1223,43 @@ providers:
         assert_eq!(saved.default, "codex");
         assert!(saved.providers.is_empty());
         assert!(saved.with_codex(true).provider(None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_starts_private_and_preserves_explicit_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings").join("config.toml");
+        let mut config = Config::default();
+
+        config.save(&path).unwrap();
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode() & 0o077, 0);
+
+        for expected in [0o400, 0o640] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(expected)).unwrap();
+            config.server = format!("127.0.0.1:{}", expected);
+            config.save(&path).unwrap();
+            assert_eq!(mode(), expected);
+            assert_eq!(Config::load(&path).unwrap().server, config.server);
+        }
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn config_save_cleans_up_when_destination_is_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("config.json");
+        fs::create_dir(&destination).unwrap();
+
+        assert!(matches!(
+            Config::default().save(&destination),
+            Err(ConfigError::Write { path, .. }) if path == destination
+        ));
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
