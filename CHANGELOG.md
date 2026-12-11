@@ -4,6 +4,8 @@
 
 ## [未发布]
 
+- 新增浏览器跨域支持（顶层 `cors`,默认开启）：所有响应带上 `Access-Control-Allow-Origin: *` 与 `Access-Control-Expose-Headers: *`，`OPTIONS` 预检在鉴权之前直接返回 `204`（回显请求方法与请求头，`Access-Control-Max-Age: 600`），因此另一个源上的 Web UI 可以直接调用代理，包括 `Authorization` 等自定义请求头；预检不携带凭据，不会被 `apikey` 拦下。`cors = false` 关闭后不再返回 CORS 头，`OPTIONS` 按普通请求处理；配置重载后对新请求生效。
+
 - 模型目录元数据新增按模型生效的 `metadata.<model-id>` 表（`contextWindow`、`maxTokens`、`input`、`reasoning`）：一个 provider 提供不同规格模型时可分别描述，配置别名与内置别名继承其指向模型的 `metadata`。当配置与上游目录已提供完整的上下文窗口和输出 token 上限时，该模型不再触发 OpenRouter 元数据查询。
 
 - 取消 provider 级 `contextWindow`、`maxTokens`、`input`、`reasoning`：模型目录元数据改为只按模型声明（`metadata.<model-id>`），`/models` 不再把统一上限套用到 provider 服务的每个模型上（真上限更低的模型会让客户端按超限的 `max_output_tokens` 请求，被上游以 `400 InvalidParameter` 拒绝）。配置里继续写这四个 provider 字段不会报错,而是被忽略(加载配置时未定义的键一律忽略),因此旧配置仍可加载,只是这些值不再生效。

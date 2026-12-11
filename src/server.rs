@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{ConnectInfo, State, ws::WebSocketUpgrade},
-    http::{HeaderMap, Method, Request, Response, StatusCode, Uri},
+    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri, header},
     middleware::{self, Next},
     response::IntoResponse,
     routing::{any, get},
@@ -158,6 +158,9 @@ fn app_with_auth(
         ))
         .route("/health", get(health))
         .layer(middleware::from_fn_with_state(state.clone(), access_log))
+        // Outermost: a browser preflight carries no credentials, so it has to
+        // be answered before the API-key middleware sees the request.
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
 }
 
@@ -270,6 +273,67 @@ async fn access_log(
         latency_ms = started.elapsed().as_millis() as u64,
         "request completed"
     );
+    response
+}
+
+/// Answer CORS preflights and let browser clients read every response.
+///
+/// The proxy is usually driven by a web UI on another origin, which cannot read
+/// a response without `Access-Control-Allow-Origin` and cannot send an
+/// `Authorization` header without a successful preflight. Browsers never attach
+/// credentials to a preflight, so the API-key middleware runs only after this
+/// layer has answered one.
+async fn cors(
+    State(state): State<ServerState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response<Body> {
+    if !state.runtime.borrow().config.cors {
+        return next.run(request).await;
+    }
+
+    let origin = request.headers().contains_key(header::ORIGIN);
+    let requested_method = request
+        .headers()
+        .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+        .cloned();
+    if request.method() == Method::OPTIONS
+        && origin
+        && let Some(requested_method) = requested_method
+    {
+        let requested_headers = request
+            .headers()
+            .get(header::ACCESS_CONTROL_REQUEST_HEADERS)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("*"));
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        let headers = response.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        headers.insert(header::ACCESS_CONTROL_ALLOW_METHODS, requested_method);
+        headers.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, requested_headers);
+        headers.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            HeaderValue::from_static("600"),
+        );
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+        // Streaming responses carry usage in headers the client may want.
+        headers.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("*"),
+        );
+    }
     response
 }
 
@@ -1050,6 +1114,7 @@ mod tests {
             instance_id: None,
             server: "127.0.0.1:0".into(),
             access_log: false,
+            cors: true,
             usage_db: false.into(),
             injects: Default::default(),
             api_key: None,
@@ -1750,6 +1815,103 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn cors_answers_preflights_before_auth() {
+        let (upstream, _) = start_upstream(json!({"object": "list", "data": []})).await;
+        let mut config = test_config(&upstream);
+        config.api_key = Some("client-secret".into());
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+
+        // A browser preflight carries no credentials, so it must be answered
+        // before the API-key middleware runs.
+        let preflight = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("http://{proxy}/v1/models"),
+            )
+            .header("origin", "https://ui.test")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization,content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+        let headers = preflight.headers();
+        assert_eq!(headers["access-control-allow-origin"], "*");
+        assert_eq!(headers["access-control-allow-methods"], "POST");
+        assert_eq!(
+            headers["access-control-allow-headers"],
+            "authorization,content-type"
+        );
+        assert_eq!(headers["access-control-max-age"], "600");
+
+        // Allowed and rejected responses alike stay readable in the browser.
+        let allowed = client
+            .get(format!("http://{proxy}/providers"))
+            .header("origin", "https://ui.test")
+            .bearer_auth("client-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), 200);
+        assert_eq!(allowed.headers()["access-control-allow-origin"], "*");
+        assert_eq!(allowed.headers()["access-control-expose-headers"], "*");
+
+        let rejected = client
+            .get(format!("http://{proxy}/providers"))
+            .header("origin", "https://ui.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), 401);
+        assert_eq!(rejected.headers()["access-control-allow-origin"], "*");
+    }
+
+    #[tokio::test]
+    async fn cors_can_be_disabled() {
+        let (upstream, _) = start_upstream(json!({"object": "list", "data": []})).await;
+        let mut config = test_config(&upstream);
+        config.cors = false;
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+
+        let response = client
+            .get(format!("http://{proxy}/providers"))
+            .header("origin", "https://ui.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        let preflight = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("http://{proxy}/v1/models"),
+            )
+            .header("origin", "https://ui.test")
+            .header("access-control-request-method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+        assert!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
     }
 
     #[tokio::test]

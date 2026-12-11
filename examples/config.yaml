@@ -1,5 +1,7 @@
 server: 127.0.0.1:8080
 access_log: true
+# Browser cross-origin access is on by default; set `cors: false` to disable.
+# cors: true
 apikey: ${LLMAPI_API_KEY}
 default: deepseek
 providers:
