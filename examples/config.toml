@@ -7,13 +7,15 @@ default = "deepseek"
 type = "chat"
 baseurl = "https://api.deepseek.com/v1"
 apikey = "${DEEPSEEK_API_KEY}"
-# Optional model aliases and catalog metadata:
+# Optional model aliases and per-model catalog metadata. Catalog fields are
+# only accepted per model: provider-wide `contextWindow`, `maxTokens`, `input`
+# and `reasoning` are ignored.
 # alias = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
+# [providers.deepseek.metadata.deepseek-chat]
 # contextWindow = 128000
 # maxTokens = 8192
 # input = ["text"]
 # reasoning = true
-# Per-model overrides win over the provider-wide values above:
 # [providers.deepseek.metadata.deepseek-reasoner]
 # contextWindow = 64000
 # maxTokens = 16384

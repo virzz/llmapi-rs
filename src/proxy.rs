@@ -898,10 +898,6 @@ fn catalog_options(upstream: &UpstreamConfig) -> models::CatalogOptions {
             .to_string(),
         ),
         aliases: upstream.model_aliases.clone(),
-        context_window: upstream.context_window,
-        max_tokens: upstream.max_tokens,
-        input: upstream.input.clone(),
-        reasoning: upstream.reasoning,
         metadata: upstream.model_metadata.clone(),
     }
 }
