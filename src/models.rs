@@ -84,14 +84,10 @@ pub struct CatalogOptions {
     /// (for example `openai` versus `openai-codex`).
     pub provider: Option<String>,
     pub aliases: BTreeMap<String, String>,
-    /// Provider-wide card overrides: they apply to every model the catalog
-    /// lists and act as defaults for [`Self::metadata`].
-    pub context_window: Option<u32>,
-    pub max_tokens: Option<u32>,
-    pub input: Vec<String>,
-    pub reasoning: Option<bool>,
-    /// Per-model card overrides keyed by client-facing model ID. They win over
-    /// the provider-wide fields above.
+    /// Per-model card overrides keyed by client-facing model ID. There are no
+    /// provider-wide overrides: only a model that is explicitly described gets
+    /// a value, so one blanket flag can never leak onto every model a provider
+    /// serves.
     pub metadata: BTreeMap<String, ModelMetadata>,
 }
 
@@ -106,12 +102,7 @@ pub struct ExternalModel {
 
 impl CatalogOptions {
     pub fn is_customized(&self) -> bool {
-        !self.aliases.is_empty()
-            || self.context_window.is_some()
-            || self.max_tokens.is_some()
-            || !self.input.is_empty()
-            || self.reasoning.is_some()
-            || !self.metadata.is_empty()
+        !self.aliases.is_empty() || !self.metadata.is_empty()
     }
 
     /// Card overrides that apply to one model ID. An alias resolves to the
@@ -133,12 +124,8 @@ impl CatalogOptions {
     fn configured_limits(&self, id: &str) -> (Option<u32>, Option<u32>) {
         let metadata = self.metadata_for(id);
         (
-            metadata
-                .and_then(|metadata| metadata.context_window)
-                .or(self.context_window),
-            metadata
-                .and_then(|metadata| metadata.max_tokens)
-                .or(self.max_tokens),
+            metadata.and_then(|metadata| metadata.context_window),
+            metadata.and_then(|metadata| metadata.max_tokens),
         )
     }
 }
@@ -468,26 +455,18 @@ fn apply_metadata(entry: &mut Value, key: &str, options: &CatalogOptions) -> boo
     let Some(object) = entry.as_object_mut() else {
         return false;
     };
-    // Per-model overrides win over the provider-wide ones.
-    // A bundled card can add its canonical `id` to a Codex entry, but that
-    // entry's client-facing identity is still its `slug`.
+    // Per-model overrides only: a bundled card can add its canonical `id` to a
+    // Codex entry, but that entry's client-facing identity is still its `slug`.
     let metadata = object
         .get(key)
         .and_then(Value::as_str)
         .and_then(|id| options.metadata_for(id));
-    let context_window = metadata
-        .and_then(|metadata| metadata.context_window)
-        .or(options.context_window);
-    let max_tokens = metadata
-        .and_then(|metadata| metadata.max_tokens)
-        .or(options.max_tokens);
+    let context_window = metadata.and_then(|metadata| metadata.context_window);
+    let max_tokens = metadata.and_then(|metadata| metadata.max_tokens);
     let input = metadata
         .map(|metadata| metadata.input.as_slice())
-        .filter(|input| !input.is_empty())
-        .unwrap_or(options.input.as_slice());
-    let reasoning = metadata
-        .and_then(|metadata| metadata.reasoning)
-        .or(options.reasoning);
+        .unwrap_or_default();
+    let reasoning = metadata.and_then(|metadata| metadata.reasoning);
     let mut changed = false;
     if let Some(context_window) = context_window {
         let value = json!(context_window);
@@ -952,13 +931,9 @@ mod tests {
     }
 
     #[test]
-    fn per_model_metadata_overrides_provider_wide_fields() {
+    fn per_model_metadata_only_touches_described_models() {
         let mut value = json!({"data": [{"id": "large"}, {"id": "small"}, {"id": "plain"}]});
         let options = CatalogOptions {
-            context_window: Some(8192),
-            max_tokens: Some(1024),
-            input: vec!["text".into()],
-            reasoning: Some(false),
             aliases: BTreeMap::from([("fast".into(), "large".into())]),
             metadata: BTreeMap::from([
                 (
@@ -989,14 +964,15 @@ mod tests {
         assert_eq!(find("large")["max_output_tokens"], 32_768);
         assert_eq!(find("large")["input_modalities"], json!(["text", "image"]));
         assert_eq!(find("large")["reasoning"], true);
-        // Fields a per-model card leaves unset keep the provider-wide value.
+        // Fields a per-model card leaves unset stay absent: there is no
+        // provider-wide fallback to inherit.
         assert_eq!(find("small")["max_output_tokens"], 2048);
-        assert_eq!(find("small")["context_window"], 8192);
-        assert_eq!(find("small")["input_modalities"], json!(["text"]));
-        assert_eq!(find("small")["reasoning"], false);
-        // Models without a card use the provider-wide values only.
-        assert_eq!(find("plain")["context_window"], 8192);
-        assert_eq!(find("plain")["max_output_tokens"], 1024);
+        assert!(find("small").get("context_window").is_none());
+        assert!(find("small").get("input_modalities").is_none());
+        assert!(find("small").get("reasoning").is_none());
+        // Models without a card are left alone.
+        assert!(find("plain").get("context_window").is_none());
+        assert!(find("plain").get("max_output_tokens").is_none());
         // A configured alias inherits the card of the model it points at.
         assert_eq!(find("fast")["context_window"], 200_000);
         assert_eq!(find("fast")["max_output_tokens"], 32_768);
@@ -1106,10 +1082,6 @@ mod tests {
     fn per_model_metadata_follows_configured_aliases_to_bundled_aliases() {
         let options = CatalogOptions {
             aliases: BTreeMap::from([("fast".into(), "deepseek-chat".into())]),
-            context_window: Some(8192),
-            max_tokens: Some(1024),
-            input: vec!["text".into()],
-            reasoning: Some(false),
             metadata: BTreeMap::from([(
                 "deepseek-flash".into(),
                 ModelMetadata {
@@ -1143,26 +1115,20 @@ mod tests {
     fn configured_limits_skip_openrouter_lookups() {
         let value = json!({"data": [{"id": "mythos-9", "owned_by": "acme"}]});
         assert_eq!(external_models(&value, &CatalogOptions::default()).len(), 1);
-        for options in [
-            CatalogOptions {
-                metadata: BTreeMap::from([(
-                    "mythos-9".into(),
-                    ModelMetadata {
-                        context_window: Some(1000),
-                        max_tokens: Some(100),
-                        ..ModelMetadata::default()
-                    },
-                )]),
-                ..CatalogOptions::default()
-            },
-            CatalogOptions {
-                context_window: Some(1000),
-                max_tokens: Some(100),
-                ..CatalogOptions::default()
-            },
-        ] {
-            assert!(external_models(&value, &options).is_empty());
-        }
+        // Only a complete per-model card suppresses the lookup; a partial one
+        // still needs the missing half filled in.
+        let options = CatalogOptions {
+            metadata: BTreeMap::from([(
+                "mythos-9".into(),
+                ModelMetadata {
+                    context_window: Some(1000),
+                    max_tokens: Some(100),
+                    ..ModelMetadata::default()
+                },
+            )]),
+            ..CatalogOptions::default()
+        };
+        assert!(external_models(&value, &options).is_empty());
     }
 
     #[test]
@@ -1174,10 +1140,15 @@ mod tests {
                 ("fast".into(), "upstream".into()),
                 ("orphan".into(), "missing".into()),
             ]),
-            context_window: Some(2000),
-            max_tokens: Some(64),
-            input: vec!["text".into(), "image".into()],
-            reasoning: Some(true),
+            metadata: BTreeMap::from([(
+                "upstream".into(),
+                ModelMetadata {
+                    context_window: Some(2000),
+                    max_tokens: Some(64),
+                    input: vec!["text".into(), "image".into()],
+                    reasoning: Some(true),
+                },
+            )]),
             ..CatalogOptions::default()
         };
         customize_catalog(&mut value, &options).unwrap();
@@ -1245,7 +1216,13 @@ mod tests {
         let mut value = json!({"models": [{"id": "upstream", "slug": "upstream"}]});
         let options = CatalogOptions {
             aliases: BTreeMap::from([("fast".into(), "upstream".into())]),
-            reasoning: Some(false),
+            metadata: BTreeMap::from([(
+                "upstream".into(),
+                ModelMetadata {
+                    reasoning: Some(false),
+                    ..ModelMetadata::default()
+                },
+            )]),
             ..CatalogOptions::default()
         };
         customize_catalog(&mut value, &options).unwrap();
@@ -1606,14 +1583,19 @@ mod tests {
     }
 
     #[test]
-    fn bundled_defaults_follow_aliases_and_provider_overrides_win() {
+    fn bundled_defaults_follow_aliases_and_model_overrides_win() {
         let mut value = json!({"data": [{"id": "deepseek-v4-pro"}]});
         let options = CatalogOptions {
             aliases: BTreeMap::from([("fast".into(), "deepseek-v4-pro".into())]),
-            context_window: Some(64000),
-            max_tokens: Some(8192),
-            input: vec!["image".into()],
-            reasoning: Some(true),
+            metadata: BTreeMap::from([(
+                "deepseek-v4-pro".into(),
+                ModelMetadata {
+                    context_window: Some(64000),
+                    max_tokens: Some(8192),
+                    input: vec!["image".into()],
+                    reasoning: Some(true),
+                },
+            )]),
             ..CatalogOptions::default()
         };
         customize_catalog(&mut value, &options).unwrap();
@@ -1679,8 +1661,14 @@ mod tests {
     #[test]
     fn metadata_only_configuration_marks_the_catalog_changed() {
         let options = CatalogOptions {
-            context_window: Some(2000),
-            max_tokens: Some(64),
+            metadata: BTreeMap::from([(
+                "m".into(),
+                ModelMetadata {
+                    context_window: Some(2000),
+                    max_tokens: Some(64),
+                    ..ModelMetadata::default()
+                },
+            )]),
             ..CatalogOptions::default()
         };
         let mut value = json!({"object": "list", "data": [{"id": "m", "context_window": 1000}]});

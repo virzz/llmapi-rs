@@ -655,10 +655,15 @@ mod tests {
             upstream
                 .model_aliases
                 .insert("fast".into(), "upstream-model".into());
-            upstream.context_window = Some(2000);
-            upstream.max_tokens = Some(64);
-            upstream.input = vec!["text".into(), "image".into()];
-            upstream.reasoning = Some(true);
+            upstream.model_metadata.insert(
+                "upstream-model".into(),
+                crate::config::ModelMetadata {
+                    context_window: Some(2000),
+                    max_tokens: Some(64),
+                    input: vec!["text".into(), "image".into()],
+                    reasoning: Some(true),
+                },
+            );
         }
         let proxy = start_proxy(config).await;
 
@@ -762,8 +767,6 @@ mod tests {
                 .unwrap()
                 .as_upstream_mut()
                 .unwrap();
-            upstream.context_window = Some(8192);
-            upstream.max_tokens = Some(1024);
             upstream.model_metadata.insert(
                 "large-model".into(),
                 crate::config::ModelMetadata {
@@ -793,9 +796,11 @@ mod tests {
             json!(["text", "image"])
         );
         assert_eq!(find("large-model")["reasoning"], true);
-        // A model without its own card keeps the provider-wide values.
-        assert_eq!(find("small-model")["context_window"], 8192);
-        assert_eq!(find("small-model")["max_output_tokens"], 1024);
+        // A model without its own card is left untouched: there is no
+        // provider-wide override to inherit.
+        assert!(find("small-model").get("context_window").is_none());
+        assert!(find("small-model").get("max_output_tokens").is_none());
+        assert!(find("small-model").get("input_modalities").is_none());
     }
 
     #[tokio::test]
@@ -819,8 +824,14 @@ mod tests {
                 .unwrap()
                 .as_upstream_mut()
                 .unwrap();
-            upstream.context_window = Some(2000);
-            upstream.max_tokens = Some(64);
+            upstream.model_metadata.insert(
+                "upstream-model".into(),
+                crate::config::ModelMetadata {
+                    context_window: Some(2000),
+                    max_tokens: Some(64),
+                    ..crate::config::ModelMetadata::default()
+                },
+            );
         }
         let proxy = start_proxy(config).await;
 

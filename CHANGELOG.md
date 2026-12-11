@@ -4,7 +4,9 @@
 
 ## [未发布]
 
-- 模型目录元数据新增按模型生效的 `metadata.<model-id>` 表（`contextWindow`、`maxTokens`、`input`、`reasoning`）：一个 provider 提供不同规格模型时可分别描述，未设置的字段回落到 provider 级取值，配置别名与内置别名继承其指向模型的 `metadata`；provider 级字段保留为默认值。当配置与上游目录已提供完整的上下文窗口和输出 token 上限时，该模型不再触发 OpenRouter 元数据查询。
+- 模型目录元数据新增按模型生效的 `metadata.<model-id>` 表（`contextWindow`、`maxTokens`、`input`、`reasoning`）：一个 provider 提供不同规格模型时可分别描述，配置别名与内置别名继承其指向模型的 `metadata`。当配置与上游目录已提供完整的上下文窗口和输出 token 上限时，该模型不再触发 OpenRouter 元数据查询。
+
+- 取消 provider 级 `contextWindow`、`maxTokens`、`input`、`reasoning`：模型目录元数据改为只按模型声明（`metadata.<model-id>`），`/models` 不再把统一上限套用到 provider 服务的每个模型上（真上限更低的模型会让客户端按超限的 `max_output_tokens` 请求，被上游以 `400 InvalidParameter` 拒绝）。配置里继续写这四个 provider 字段不会报错,而是被忽略(加载配置时未定义的键一律忽略),因此旧配置仍可加载,只是这些值不再生效。
 
 - `/models` 目录中每个模型条目新增 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite`）：上游或内置元数据提供的值保留，缺失字段补 `0`；两种客户端形状与别名条目同样带上该字段。因为目录总会被补齐，`/models` 一般不再复用上游 `ETag`。
 

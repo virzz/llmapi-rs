@@ -122,22 +122,16 @@ pub struct UpstreamConfig {
     pub instance_id: Option<String>,
     /// Client-facing model IDs mapped to the model ID sent upstream.
     pub model_aliases: BTreeMap<String, String>,
-    /// Model-card overrides applied to every catalog entry. Prefer
-    /// [`Self::model_metadata`] when a provider serves models with different
-    /// limits.
-    pub context_window: Option<u32>,
-    pub max_tokens: Option<u32>,
-    pub input: Vec<String>,
-    pub reasoning: Option<bool>,
-    /// Model-card overrides for individual model IDs. They win over the
-    /// provider-wide fields above; keys are client-facing model IDs, so an
-    /// alias resolves to the metadata of the model it points at.
+    /// Model-card overrides keyed by client-facing model ID. There are
+    /// deliberately no provider-wide overrides: every catalog field is
+    /// described per model, so a provider that serves models with different
+    /// limits can never advertise one blanket value. An alias key resolves to
+    /// the model it points at.
     pub model_metadata: BTreeMap<String, ModelMetadata>,
 }
 
-/// Per-model catalog metadata. Overrides the provider-wide fields above for a
-/// single model ID in the `/models` catalog, so providers that serve models
-/// with different limits can describe each one.
+/// Per-model catalog metadata for a single model ID in the `/models` catalog,
+/// so providers that serve models with different limits can describe each one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelMetadata {
     #[serde(
@@ -643,10 +637,6 @@ impl std::fmt::Debug for UpstreamConfig {
             .field("models", &self.models)
             .field("instance_id", &self.instance_id)
             .field("model_aliases", &self.model_aliases)
-            .field("context_window", &self.context_window)
-            .field("max_tokens", &self.max_tokens)
-            .field("input", &self.input)
-            .field("reasoning", &self.reasoning)
             .field("model_metadata", &self.model_metadata)
             .finish()
     }
@@ -661,10 +651,6 @@ impl Default for UpstreamConfig {
             models: Vec::new(),
             instance_id: None,
             model_aliases: BTreeMap::new(),
-            context_window: None,
-            max_tokens: None,
-            input: Vec::new(),
-            reasoning: None,
             model_metadata: BTreeMap::new(),
         }
     }
@@ -692,14 +678,6 @@ impl UpstreamConfig {
                 return Err(ConfigError::InvalidModelAlias(name.to_string()));
             }
         }
-        if self.context_window == Some(0) || self.max_tokens == Some(0) {
-            return Err(ConfigError::InvalidModelMetadata(name.to_string()));
-        }
-        if let (Some(context_window), Some(max_tokens)) = (self.context_window, self.max_tokens)
-            && max_tokens > context_window
-        {
-            return Err(ConfigError::InvalidModelMetadata(name.to_string()));
-        }
         if self.models.iter().any(|model| model.is_empty()) {
             return Err(ConfigError::InvalidModelMetadata(name.to_string()));
         }
@@ -707,10 +685,8 @@ impl UpstreamConfig {
             if model.is_empty() || metadata.input.iter().any(|input| input.is_empty()) {
                 return Err(ConfigError::InvalidModelMetadata(name.to_string()));
             }
-            // Provider-wide fields act as defaults, so a per-model card is
-            // checked against the limits it actually ends up with.
-            let context_window = metadata.context_window.or(self.context_window);
-            let max_tokens = metadata.max_tokens.or(self.max_tokens);
+            let context_window = metadata.context_window;
+            let max_tokens = metadata.max_tokens;
             if context_window == Some(0) || max_tokens == Some(0) {
                 return Err(ConfigError::InvalidModelMetadata(name.to_string()));
             }
@@ -751,7 +727,6 @@ impl UpstreamConfig {
             .into_iter()
             .map(|(alias, target)| (alias.trim().to_string(), target.trim().to_string()))
             .collect();
-        self.input = trimmed(std::mem::take(&mut self.input));
         let metadata = std::mem::take(&mut self.model_metadata);
         self.model_metadata = metadata
             .into_iter()
@@ -882,14 +857,6 @@ struct ProviderConfigRaw {
         default
     )]
     model_aliases: BTreeMap<String, String>,
-    #[serde(rename = "contextWindow", alias = "context_window", default)]
-    context_window: Option<u32>,
-    #[serde(rename = "maxTokens", alias = "max_tokens", default)]
-    max_tokens: Option<u32>,
-    #[serde(default)]
-    input: Vec<String>,
-    #[serde(default)]
-    reasoning: Option<bool>,
     #[serde(
         rename = "metadata",
         alias = "modelMetadata",
@@ -901,6 +868,9 @@ struct ProviderConfigRaw {
 
 impl ProviderConfigRaw {
     fn into_config(self) -> Result<ProviderConfig, String> {
+        // Unknown config keys are ignored on purpose (no `deny_unknown_fields`),
+        // so a config that still carries the removed provider-wide catalog
+        // fields loads fine and those keys simply lose their effect.
         match self.provider_type {
             Provider::Lb => {
                 if self.instance_id.is_some() {
@@ -915,13 +885,7 @@ impl ProviderConfigRaw {
                 if self.models.is_some() {
                     return Err("lb provider does not accept `models`".into());
                 }
-                if !self.model_aliases.is_empty()
-                    || self.context_window.is_some()
-                    || self.max_tokens.is_some()
-                    || !self.input.is_empty()
-                    || self.reasoning.is_some()
-                    || !self.model_metadata.is_empty()
-                {
+                if !self.model_aliases.is_empty() || !self.model_metadata.is_empty() {
                     return Err("lb provider does not accept model metadata".into());
                 }
                 let members = match self.members {
@@ -956,10 +920,6 @@ impl ProviderConfigRaw {
                     models: self.models.flatten().unwrap_or_default(),
                     instance_id: self.instance_id,
                     model_aliases: self.model_aliases,
-                    context_window: self.context_window,
-                    max_tokens: self.max_tokens,
-                    input: self.input,
-                    reasoning: self.reasoning,
                     model_metadata: self.model_metadata,
                 }))
             }
@@ -991,14 +951,6 @@ struct UpstreamWire<'a> {
     instance_id: Option<&'a str>,
     #[serde(rename = "alias", skip_serializing_if = "BTreeMap::is_empty")]
     model_aliases: &'a BTreeMap<String, String>,
-    #[serde(rename = "contextWindow", skip_serializing_if = "Option::is_none")]
-    context_window: Option<u32>,
-    #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
-    max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    input: &'a [String],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<bool>,
     #[serde(rename = "metadata", skip_serializing_if = "BTreeMap::is_empty")]
     model_metadata: &'a BTreeMap<String, ModelMetadata>,
 }
@@ -1023,10 +975,6 @@ impl Serialize for ProviderConfig {
                 models: &upstream.models,
                 instance_id: upstream.instance_id.as_deref(),
                 model_aliases: &upstream.model_aliases,
-                context_window: upstream.context_window,
-                max_tokens: upstream.max_tokens,
-                input: &upstream.input,
-                reasoning: upstream.reasoning,
                 model_metadata: &upstream.model_metadata,
             }
             .serialize(serializer),
@@ -1307,7 +1255,6 @@ providers:
     type: chat
     baseurl: https://a.test/v1
     apikey: sk-a
-    contextWindow: 8192
     metadata:
       gpt-5:
         contextWindow: 128000
@@ -1319,7 +1266,6 @@ providers:
 "#;
         let config = Config::parse(Path::new("config.yaml"), yaml).unwrap();
         let upstream = config.providers["a"].as_upstream().unwrap();
-        assert_eq!(upstream.context_window, Some(8192));
         let gpt5 = &upstream.model_metadata["gpt-5"];
         assert_eq!(gpt5.context_window, Some(128_000));
         assert_eq!(gpt5.max_tokens, Some(16_384));
@@ -1351,8 +1297,8 @@ providers:
     #[test]
     fn rejects_invalid_per_model_catalog_metadata() {
         for body in [
-            // Output limit above the context window it inherits.
-            "    contextWindow: 8192\n    metadata:\n      gpt-5:\n        maxTokens: 16384\n",
+            // Output limit above the context window of the same model.
+            "    metadata:\n      gpt-5:\n        contextWindow: 8192\n        maxTokens: 16384\n",
             // Zero limits.
             "    metadata:\n      gpt-5:\n        maxTokens: 0\n",
             "    metadata:\n      gpt-5:\n        contextWindow: 0\n",
@@ -1373,10 +1319,44 @@ providers:
             );
         }
 
-        // A per-model card is checked against the limits it ends up with, so
-        // an output limit may sit below the inherited context window.
-        let valid = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test/v1\n    apikey: sk-a\n    contextWindow: 8192\n    metadata:\n      gpt-5:\n        maxTokens: 4096\n";
+        // A per-model card may set an output limit below its context window.
+        let valid = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test/v1\n    apikey: sk-a\n    metadata:\n      gpt-5:\n        contextWindow: 8192\n        maxTokens: 4096\n";
         assert!(Config::parse(Path::new("config.yaml"), valid).is_ok());
+    }
+
+    #[test]
+    fn ignores_provider_wide_catalog_metadata() {
+        // The removed provider-wide fields are ordinary unknown keys now: they
+        // load without an error and lose their effect.
+        for body in [
+            ("contextWindow", "    contextWindow: 8192\n"),
+            ("maxTokens", "    maxTokens: 1024\n"),
+            ("input", "    input: [text]\n"),
+            ("reasoning", "    reasoning: true\n"),
+            ("unknownKey", "    whatever: 1\n"),
+        ] {
+            let yaml = format!(
+                "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test/v1\n    apikey: sk-a\n{}",
+                body.1
+            );
+            let config = Config::parse(Path::new("config.yaml"), &yaml)
+                .unwrap_or_else(|error| panic!("{body:?} must be ignored: {error}"));
+            let upstream = config.providers["a"].as_upstream().unwrap();
+            assert!(upstream.model_metadata.is_empty(), "{body:?}");
+            let serialized = serde_json::to_value(&config.providers["a"]).unwrap();
+            assert!(serialized.get(body.0).is_none(), "{body:?}");
+        }
+        // Serialized providers never carry the removed fields either.
+        let config = Config::parse(
+            Path::new("config.yaml"),
+            "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test/v1\n    apikey: sk-a\n    metadata:\n      gpt-5:\n        maxTokens: 4096\n",
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(&config.providers["a"]).unwrap();
+        for field in ["contextWindow", "maxTokens", "input", "reasoning"] {
+            assert!(serialized.get(field).is_none(), "{field} leaked");
+        }
+        assert_eq!(serialized["metadata"]["gpt-5"]["maxTokens"], 4096);
     }
 
     #[test]
@@ -1390,7 +1370,7 @@ providers:
         let empty_model = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: sk-a\n    models:\n      - \"\"\n";
         assert!(Config::parse(Path::new("config.yaml"), empty_model).is_err());
 
-        let inconsistent = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: sk-a\n    contextWindow: 1000\n    maxTokens: 2000\n";
+        let inconsistent = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    apikey: sk-a\n    metadata:\n      gpt-5:\n        contextWindow: 1000\n        maxTokens: 2000\n";
         assert!(matches!(
             Config::parse(Path::new("config.yaml"), inconsistent),
             Err(ConfigError::InvalidModelMetadata(name)) if name == "a"
@@ -1467,26 +1447,32 @@ providers:
     alias:
       fast: upstream-fast
       smart: upstream-smart
-    contextWindow: 128000
-    maxTokens: 4096
-    input: [text, image]
-    reasoning: true
+    metadata:
+      upstream-fast:
+        contextWindow: 128000
+        maxTokens: 4096
+        input: [text, image]
+        reasoning: true
 "#;
         let config = Config::parse(Path::new("config.yaml"), yaml).unwrap();
         let upstream = config.providers["a"].as_upstream().unwrap();
         assert_eq!(upstream.model_aliases["fast"], "upstream-fast");
         assert_eq!(upstream.resolve_model("fast"), "upstream-fast");
         assert_eq!(upstream.resolve_model("other"), "other");
-        assert_eq!(upstream.context_window, Some(128_000));
-        assert_eq!(upstream.max_tokens, Some(4096));
-        assert_eq!(upstream.input, ["text", "image"]);
-        assert_eq!(upstream.reasoning, Some(true));
+        let card = &upstream.model_metadata["upstream-fast"];
+        assert_eq!(card.context_window, Some(128_000));
+        assert_eq!(card.max_tokens, Some(4096));
+        assert_eq!(card.input, ["text", "image"]);
+        assert_eq!(card.reasoning, Some(true));
 
         let serialized = serde_json::to_value(&config.providers["a"]).unwrap();
         assert_eq!(serialized["alias"]["fast"], "upstream-fast");
-        assert_eq!(serialized["contextWindow"], 128_000);
-        assert_eq!(serialized["maxTokens"], 4096);
-        assert_eq!(serialized["reasoning"], true);
+        assert_eq!(
+            serialized["metadata"]["upstream-fast"]["contextWindow"],
+            128_000
+        );
+        assert_eq!(serialized["metadata"]["upstream-fast"]["maxTokens"], 4096);
+        assert_eq!(serialized["metadata"]["upstream-fast"]["reasoning"], true);
     }
 
     #[test]
@@ -1516,12 +1502,12 @@ providers:
             Config::parse(Path::new("config.yaml"), empty_alias),
             Err(ConfigError::InvalidModelAlias(name)) if name == "a"
         ));
-        let zero_window = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    contextWindow: 0\n";
+        let zero_window = "default: a\nproviders:\n  a:\n    type: chat\n    baseurl: https://a.test\n    metadata:\n      m:\n        contextWindow: 0\n";
         assert!(matches!(
             Config::parse(Path::new("config.yaml"), zero_window),
             Err(ConfigError::InvalidModelMetadata(name)) if name == "a"
         ));
-        let lb_metadata = "default: pool\nproviders:\n  primary:\n    type: chat\n    baseurl: https://a.test\n  pool:\n    type: lb\n    members: [primary]\n    reasoning: true\n";
+        let lb_metadata = "default: pool\nproviders:\n  primary:\n    type: chat\n    baseurl: https://a.test\n  pool:\n    type: lb\n    members: [primary]\n    metadata:\n      m:\n        reasoning: true\n";
         assert!(Config::parse(Path::new("config.yaml"), lb_metadata).is_err());
     }
 

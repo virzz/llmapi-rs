@@ -103,26 +103,27 @@ journalctl --user -u llmapi.service -f
 
 普通 provider 可配置 `models = ["gpt-5", "gpt-5-mini"]`，按区分大小写的模型 ID 限制生成请求。省略 `models` 或设置为空列表时不限制模型。直连 HTTP 请求使用未列出的模型时返回 `400`，WebSocket 请求违反限制时关闭连接，`check --model` 也遵守此限制。
 
-普通 provider 还可用 `alias` 定义模型别名，并覆盖模型目录中的元数据。`contextWindow`、`maxTokens`、`input`、`reasoning` 是 provider 级默认值，作用于该 provider 的每个模型；`metadata` 表按模型 ID 覆盖它们，适合一个 provider 提供多种规格模型的场景：
+普通 provider 还可用 `alias` 定义模型别名，并按模型覆盖模型目录中的元数据。模型元数据只有 `metadata.<model-id>` 一个入口，没有 provider 级默认值：一个 provider 提供多种规格模型时，不会把某个上限套用到它服务的每个模型，也不会让客户端按这个不真实的上限去请求。旧配置里留在 provider 上的 `contextWindow`、`maxTokens`、`input`、`reasoning` 会被忽略（加载配置时未定义的键一律忽略，不报错），只是不再生效：
 
 ```toml
 [providers.deepseek]
 type = "chat"
 baseurl = "https://api.deepseek.com/v1"
 alias = { fast = "deepseek-chat", smart = "deepseek-reasoner" }
-contextWindow = 128000      # 未在 metadata 中单独列出的模型使用这组默认值
+
+[providers.deepseek.metadata.deepseek-chat]
+contextWindow = 128000
 maxTokens = 8192
 input = ["text"]
 reasoning = true
 
 [providers.deepseek.metadata.deepseek-reasoner]
-contextWindow = 64000       # 只对这个模型生效，覆盖上面的 provider 级默认值
+contextWindow = 64000       # 只对这个模型生效
 maxTokens = 16384
 input = ["text", "image"]
-reasoning = true
 ```
 
-客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表接受客户端请求名、别名解析后的上游模型 ID，以及配置中显式定义的别名。配置的别名始终作为独立的模型条目出现在 `/models` 和 `models` 命令里，即使允许列表只点名了它指向的模型（因为生成请求始终接受配置别名）；内置别名（如 `deepseek-chat`）不具备这一豁免，未在允许列表中时不会出现。`contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；`metadata.<model-id>` 表按模型 ID 覆盖同一组字段，其中未设置的字段回落到 provider 级取值，别名条目（配置别名或内置别名，如 `deepseek-chat`）继承其指向模型的 `metadata`。所有覆盖都只影响已配置的字段，其余字段仍保留上游值，上游缺失的字段再使用内置默认元数据补齐。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。目录中每个模型条目都带 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite` 四个字段），上游或内置元数据提供时保留其值、缺失时补 `0`，供客户端无需判断字段是否存在就能读取单价；因为目录总会被补齐，`/models` 通常不再复用上游 `ETag`，只有上游目录本就带完整 `cost` 时才原样透传。
+客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表接受客户端请求名、别名解析后的上游模型 ID，以及配置中显式定义的别名。配置的别名始终作为独立的模型条目出现在 `/models` 和 `models` 命令里，即使允许列表只点名了它指向的模型（因为生成请求始终接受配置别名）；内置别名（如 `deepseek-chat`）不具备这一豁免，未在允许列表中时不会出现。`metadata.<model-id>` 里的 `contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；没有在 `metadata` 中列出的模型保持上游值，别名条目（配置别名或内置别名，如 `deepseek-chat`）继承其指向模型的 `metadata`。所有覆盖都只影响已配置的字段，其余字段仍保留上游值，上游缺失的字段再使用内置默认元数据补齐。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。目录中每个模型条目都带 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite` 四个字段），上游或内置元数据提供时保留其值、缺失时补 `0`，供客户端无需判断字段是否存在就能读取单价；因为目录总会被补齐，`/models` 通常不再复用上游 `ETag`，只有上游目录本就带完整 `cost` 时才原样透传。
 
 `GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀，以及 `/backend-api/codex/v1` 这类多段客户端基础路径）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。转换结果与 [DeepSeek 模型列表格式](https://api-docs.deepseek.com/zh-cn/api/list-models) 对齐：补齐 `name`、`context_window`、`max_input_tokens`、`max_output_tokens`、`input_modalities`、`output_modalities`、`api_capabilities`，并把 Codex 的推理档位或 `reasoning_effort` 归一化为 `effort.supported_levels` 与 `effort.default_level`。内置默认元数据会补齐上游缺失的字段：`deepseek-flash`、`deepseek-v4-pro`、`tencent/hy4`、`tencent/hy4-flash` 对所有 provider 生效，`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna` 则按 provider 区分（`openai-chat`/`openai-responses`/`llmapi` 使用 `openai` 版本，`codex` 使用 `openai-codex` 版本）；内置模型条目里的 `alias` 映射会以别名 ID 和显示名暴露为额外模型（例如 `deepseek-flash-cyber = "Deepseek Flash Cyber"`），并继承目标模型的元数据，仅当上游已提供目标模型时才会出现；未命中内置表的模型保持上游原样；其中仍缺少 `context_window` 或 `max_output_tokens` 的模型，会按 `owned_by`（或 `author/slug` 形式的模型 ID）向 `https://openrouter.ai/api/v1/model/{author}/{slug}` 查询公开元数据，只补缺、不覆盖上游字段，并按进程缓存（命中 24 小时、未找到 1 小时）。
 
