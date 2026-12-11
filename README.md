@@ -85,6 +85,7 @@ journalctl --user -u llmapi.service -f
 `~/.config/enyo/llmapi.yaml`。显式选择的文件不会回退；`add` 可以在该路径创建新文件。`server` 命令的 `--server` 和 `--default` 参数会覆盖所选文件中的监听地址和默认 provider，但不修改文件。
 设置顶层 `apikey`（例如 `apikey: ${LLMAPI_API_KEY}`）后，除 `/health` 外的 HTTP 路由都要求客户端密钥。客户端可以通过 `Authorization: Bearer <key>`、`x-api-key`、`api-key` 或 `key` 查询参数发送密钥。缺失或错误的密钥返回 401。未设置顶层 `apikey` 时服务器保持开放；provider 的 `apikey` 仍是独立的上游凭据。
 设置顶层 `access_log = true`（YAML：`access_log: true`）后，每个 HTTP 请求都会向 stdout 写入一行访问日志，包含客户端地址、方法、脱敏后的路径、响应状态和处理耗时。所有请求都会记录，包括被拒绝的请求；默认关闭。服务器重新加载配置文件后，该设置对新请求生效。
+浏览器跨域访问默认开启：响应带上 `Access-Control-Allow-Origin: *` 和 `Access-Control-Expose-Headers: *`，`OPTIONS` 预检直接以 `204` 回应（回显请求的方法与请求头，`Access-Control-Max-Age: 600`），因此部署在另一个源上的 Web UI 能直接调用代理。预检请求不携带凭据，任何情况下都不会被 `apikey` 校验拦下。设置顶层 `cors = false`（YAML：`cors: false`）可关闭，此时不再返回任何 CORS 头，`OPTIONS` 按普通请求处理；重新加载配置后对新请求生效。
 服务运行期间，每 500 ms 检查一次所选配置文件，并将有效的 provider/默认 provider 变更应用到新请求。修改 `server` 时先绑定新监听器，再关闭旧监听器；绑定失败时保留旧监听器并重试。无效或缺失的文件保留最后一次有效配置；修改所选配置路径需要重启。
 
 ## HTTP 路由

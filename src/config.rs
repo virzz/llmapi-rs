@@ -20,6 +20,11 @@ pub struct Config {
     pub server: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub access_log: bool,
+    /// Answer cross-origin browser requests. Enabled by default so a web UI on
+    /// another origin can call the proxy directly; `cors = false` turns the
+    /// CORS headers and preflight handling off.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub cors: bool,
     #[serde(default, skip_serializing_if = "UsageDb::is_default")]
     pub usage_db: UsageDb,
     #[serde(default, skip_serializing_if = "Injects::is_default")]
@@ -276,6 +281,7 @@ impl Default for Config {
             instance_id: None,
             server: default_server(),
             access_log: false,
+            cors: true,
             usage_db: UsageDb::default(),
             injects: Injects::default(),
             api_key: None,
@@ -618,6 +624,7 @@ impl std::fmt::Debug for Config {
             .field("instance_id", &self.instance_id)
             .field("server", &self.server)
             .field("access_log", &self.access_log)
+            .field("cors", &self.cors)
             .field("usage_db", &self.usage_db)
             .field("injects", &self.injects)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
@@ -993,6 +1000,14 @@ fn default_server() -> String {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn validate_provider_name(name: &str) -> Result<(), ConfigError> {
@@ -1384,6 +1399,29 @@ providers:
         assert!(!debug.contains("sk-xxxxxxx"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
         assert!(debug.contains("https://xxxxxxx"), "{debug}");
+    }
+
+    #[test]
+    fn cors_defaults_on_and_reads_false() {
+        assert!(Config::default().cors);
+        assert!(
+            Config::parse(Path::new("llmapi.yaml"), CONFIG_YAML)
+                .unwrap()
+                .cors
+        );
+
+        // Enabled is the default, so it is not written back into a config.
+        let defaults = Config::parse(Path::new("llmapi.yaml"), CONFIG_YAML).unwrap();
+        assert!(
+            serde_json::to_value(&defaults)
+                .unwrap()
+                .get("cors")
+                .is_none()
+        );
+
+        let disabled = Config::parse(Path::new("llmapi.toml"), "cors = false\n").unwrap();
+        assert!(!disabled.cors);
+        assert_eq!(serde_json::to_value(&disabled).unwrap()["cors"], false);
     }
 
     #[test]

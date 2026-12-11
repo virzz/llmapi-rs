@@ -145,6 +145,14 @@ log line per HTTP request to stdout, including the client address, method and
 redacted path, response status, and handling latency. Access logs are written
 for every request, including rejected ones, and default to off. When the server
 reloads the config file, the setting takes effect for new requests.
+Cross-origin browser access is enabled by default: responses carry
+`Access-Control-Allow-Origin: *` and `Access-Control-Expose-Headers: *`, and an
+`OPTIONS` preflight is answered with `204` (echoing the requested method and
+headers, `Access-Control-Max-Age: 600`), so a web UI on another origin can call
+the proxy directly. Preflights never carry credentials, so the `apikey` check
+never rejects one. Set top-level `cors = false` (YAML: `cors: false`) to turn it
+off: no CORS headers are added and `OPTIONS` is handled like any other request.
+Reloading the config applies the change to new requests.
 While running, the server checks the selected file every 500 ms and applies valid
 provider/default changes to new requests. Changes to `server` bind a new listener
 before closing the old one; if binding fails, the old listener remains and the
