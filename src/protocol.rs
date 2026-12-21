@@ -1,4 +1,4 @@
-use super::config::{Protocol, ProviderTools};
+use super::config::{Protocol, ProviderTools, UpstreamConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputFormat {
@@ -113,6 +113,24 @@ pub fn upstream_for(protocol: Protocol) -> (UpstreamFormat, &'static str) {
         }
         Protocol::Anthropic => (UpstreamFormat::AnthropicMessages, "/messages"),
     }
+}
+
+pub(crate) fn endpoint_for_input(
+    upstream: &UpstreamConfig,
+    input: InputFormat,
+) -> (Protocol, &str) {
+    let primary = (upstream.protocol, upstream.base_url.as_str());
+    let protocol = match input {
+        InputFormat::OpenAiChat => Protocol::OpenAiChat,
+        InputFormat::OpenAiResponses => Protocol::OpenAiResponses,
+        InputFormat::AnthropicMessages | InputFormat::AnthropicCountTokens => Protocol::Anthropic,
+        InputFormat::Models | InputFormat::Tool(_) => return primary,
+    };
+    upstream
+        .extensions
+        .iter()
+        .find(|extension| extension.provider_type.protocol() == Some(protocol))
+        .map_or(primary, |extension| (protocol, extension.base_url.as_str()))
 }
 
 pub(crate) fn upstream_for_input(

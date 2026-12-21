@@ -101,6 +101,23 @@ journalctl --user -u llmapi.service -f
 
 以上路由均支持 `/v1`，例如 `/v1/responses` 和 `/{provider}/v1/responses`。
 
+同一个 provider 可以用 `extensions` 为不同请求协议指定独立的上游地址。TOML 中每个扩展使用一组双中括号。
+
+```toml
+[providers.deepseek]
+type = "responses"
+baseurl = "https://api.deepseek.com/v1"
+apikey = "${DEEPSEEK_API_KEY}"
+
+[[providers.deepseek.extensions]]
+type = "messages"
+baseurl = "https://api.deepseek.com/anthropic"
+```
+
+选中 `deepseek` 时，Claude 的 `/v1/messages` 请求直达 `/anthropic/v1/messages`，`count_tokens` 也使用该扩展。Codex 的 `/v1/responses` 请求走主地址。Chat 请求没有匹配的扩展，仍由代理转换为主上游的 Responses 协议。模型列表、搜索和抓取始终走主地址。
+
+扩展支持 `chat`、`responses` 和 `messages`，与主上游共用 `apikey`、`models` 和 `alias`。每种协议只能配置一次，短名和完整名称视为同一协议。负载均衡按成员自己的扩展配置分流。
+
 [Claude Messages](https://platform.claude.com/docs/en/api/rust/messages) 的普通请求和流式请求都使用 `POST /v1/messages`。转给 OpenAI 时，代理保留消息中的 `system` 角色，省略 Claude 专属的缓存提示，并将缓存读取和写入计入 OpenAI 的输入 token 数。创建消息需要 `max_tokens`，其中 `0` 表示仅预热 Claude 缓存，跨协议转换时返回 `400`。
 
 `POST /v1/messages/count_tokens` 由 `messages` 或 `llmapi` 上游计数，支持模型别名和允许列表，无需 `max_tokens`。负载均衡会跳过不支持计数的成员。没有兼容上游时返回 `400`。计数请求不会生成回复或写入 token 用量。
@@ -144,7 +161,7 @@ curl http://127.0.0.1:8080/deepseek/v1/tools/fetch \
 
 端点前的路径段多于一个时（provider 名从不包含 `/`），该前缀会被当作客户端自身的基础路径，选择默认 provider。因此 Codex 这类把基础地址指到更深路径的客户端可以直接工作：`/backend-api/codex/v1/models`、`/backend-api/codex/v1/responses` 都路由到默认 provider。只有单段前缀才必须匹配已配置的 provider，否则仍返回 `404 provider not found`。
 
-当选中的 provider 使用 `openai-responses` 或 `llmapi` 时，`/responses` 也接受 WebSocket 升级。
+当选中的 provider 使用 `openai-responses`、`llmapi` 或配置了 `responses` 扩展时，`/responses` 也接受 WebSocket 升级。
 
 普通 provider 可配置 `models = ["gpt-5", "gpt-5-mini"]`，按区分大小写的模型 ID 限制生成请求。省略 `models` 或设置为空列表时不限制模型。直连 HTTP 请求使用未列出的模型时返回 `400`，WebSocket 请求违反限制时关闭连接，`check --model` 也遵守此限制。
 
@@ -254,7 +271,7 @@ llmapi default pool
 llmapi list
 ```
 
-`lb` provider 不接受 `baseurl`、`apikey`、`tools` 或 `models`。`members` 必须是非空、有序且不重复的成员列表。成员必须是现有普通 provider，未知名称、自引用和嵌套 `lb` 都会被拒绝。被 `lb` 引用的 provider 在组被修改或删除前不能删除。删除 `lb` 本身不会删除成员。
+`lb` provider 不接受 `baseurl`、`apikey`、`extensions`、`tools` 或 `models`。`members` 必须是非空、有序且不重复的成员列表。成员必须是现有普通 provider，未知名称、自引用和嵌套 `lb` 都会被拒绝。被 `lb` 引用的 provider 在组被修改或删除前不能删除。删除 `lb` 本身不会删除成员。
 
 故障切换只作用于通过 `lb` 发起的请求：
 

@@ -173,6 +173,31 @@ Changing the selected config path requires a restart.
 All routes above also accept `/v1`, as in `/v1/responses` and
 `/{provider}/v1/responses`.
 
+Use `extensions` to give one provider a different upstream URL for each request
+protocol. In TOML, use double brackets for each entry.
+
+```toml
+[providers.deepseek]
+type = "responses"
+baseurl = "https://api.deepseek.com/v1"
+apikey = "${DEEPSEEK_API_KEY}"
+
+[[providers.deepseek.extensions]]
+type = "messages"
+baseurl = "https://api.deepseek.com/anthropic"
+```
+
+With `deepseek` selected, Claude's `/v1/messages` goes directly to
+`/anthropic/v1/messages`. Token counting uses the same extension. Codex's
+`/v1/responses` uses the primary URL. With no matching extension, Chat requests
+are converted to Responses on the primary upstream. Model listings, search and
+fetch always use the primary URL.
+
+Extensions support `chat`, `responses` and `messages`. They share the provider's
+`apikey`, `models` and `alias`. Each protocol can appear only once across the
+primary and its extensions, including equivalent short and long names.
+Each load balancer member uses its own extensions.
+
 [Claude Messages](https://platform.claude.com/docs/en/api/rust/messages) uses
 `POST /v1/messages` for both regular and streaming requests. When converting to
 OpenAI, the proxy preserves inline `system` roles, omits Claude cache hints, and
@@ -241,7 +266,7 @@ the default provider. Only a single-segment prefix has to name a configured
 provider; otherwise the proxy still answers `404 provider not found`.
 
 `/responses` also accepts a WebSocket upgrade when the selected provider uses
-`openai-responses` or `llmapi`.
+`openai-responses` or `llmapi`, or has a `responses` extension.
 
 A concrete provider can set `models = ["gpt-5", "gpt-5-mini"]` to allow only
 those case-sensitive model IDs. Omit `models` or use an empty list to allow
@@ -400,7 +425,7 @@ llmapi default pool
 llmapi list
 ```
 
-`lb` providers do not accept `baseurl`, `apikey`, `tools`, or `models`. Set `members` to a
+`lb` providers do not accept `baseurl`, `apikey`, `extensions`, `tools`, or `models`. Set `members` to a
 non-empty, ordered list without duplicates. Members must be existing concrete
 providers: unknown names, self references, and nested `lb` providers are
 rejected. A provider referenced by an `lb` group cannot be removed until that group is

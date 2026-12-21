@@ -1115,6 +1115,40 @@ async fn ws_echo(ws: WebSocketUpgrade) -> Response<Body> {
 }
 
 #[tokio::test]
+async fn responses_extension_accepts_websocket_upgrades() {
+    let upstream = serve(Router::new().route("/v1/responses", any(ws_echo))).await;
+    let config = Config::parse(
+        Path::new("config.toml"),
+        &format!(
+            r#"
+default = "a"
+usage_db = false
+[providers.a]
+type = "chat"
+baseurl = "{upstream}/chat"
+[[providers.a.extensions]]
+type = "responses"
+baseurl = "{upstream}/v1"
+"#
+        ),
+    )
+    .unwrap();
+    let proxy = start_proxy(config).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{proxy}/a/responses"))
+        .await
+        .unwrap();
+    use futures_util::{SinkExt, StreamExt};
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text("hi".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap().to_text().unwrap(),
+        "echo:hi"
+    );
+}
+
+#[tokio::test]
 async fn llmapi_relay_supports_responses_websocket() {
     let upstream = serve(Router::new().route("/responses", any(ws_echo))).await;
     let mut config = config_with(&["a"], &[("a", &upstream, Protocol::OpenAiResponses)]);

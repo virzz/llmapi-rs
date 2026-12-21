@@ -346,6 +346,9 @@ async fn providers(State(state): State<ServerState>) -> impl IntoResponse {
             }
             // Never expose credentials embedded in the configured URL.
             upstream.base_url = redact::url(&upstream.base_url);
+            for extension in &mut upstream.extensions {
+                extension.base_url = redact::url(&extension.base_url);
+            }
         }
     }
     Json(json!({"default": config.default, "providers": config.providers}))
@@ -1713,6 +1716,97 @@ providers:
     }
 
     #[tokio::test]
+    async fn provider_extensions_route_native_requests_and_share_model_policy() {
+        let (primary, responses) = start_upstream(json!({"object":"response"})).await;
+        let (extension, messages) = start_upstream(json!({"type":"message"})).await;
+        let config = Config::parse(
+            Path::new("config.toml"),
+            &format!(
+                r#"
+default = "deepseek"
+usage_db = false
+[providers.deepseek]
+type = "responses"
+baseurl = "{primary}/v1"
+apikey = "shared"
+models = ["gpt-5"]
+alias = {{ fast = "gpt-5" }}
+[[providers.deepseek.extensions]]
+type = "messages"
+baseurl = "{extension}/anthropic"
+[providers.pool]
+type = "lb"
+members = ["deepseek"]
+"#
+            ),
+        )
+        .unwrap();
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+        let mut body = json!({"model":"fast","max_tokens":8,"messages":[{"role":"user","content":"Hi"}],"metadata":{"user_id":"test"}});
+        let result = client
+            .post(format!("http://{proxy}/deepseek/v1/messages"))
+            .header("anthropic-version", "2023-06-01")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        let request = messages.lock().await.take().unwrap();
+        assert_eq!(request.uri, "/anthropic/v1/messages");
+        assert_eq!(request.headers["x-api-key"], "shared");
+        assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+        body["model"] = json!("gpt-5");
+        assert_eq!(request.body, body);
+
+        let result = client
+            .post(format!("http://{proxy}/pool/messages/count_tokens"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        assert_eq!(
+            messages.lock().await.take().unwrap().uri,
+            "/anthropic/v1/messages/count_tokens"
+        );
+
+        body["model"] = json!("other");
+        let result = client
+            .post(format!("http://{proxy}/messages"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+        assert!(messages.lock().await.is_none());
+        assert!(responses.lock().await.is_none());
+
+        let body = json!({"model":"gpt-5","input":"Hi","store":false});
+        let result = client
+            .post(format!("http://{proxy}/v1/responses"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        let request = responses.lock().await.take().unwrap();
+        assert_eq!(request.uri, "/v1/responses");
+        assert_eq!(request.headers["authorization"], "Bearer shared");
+        assert_eq!(request.body, body);
+
+        client
+            .post(format!("http://{proxy}/chat/completions"))
+            .json(&json!({"model":"gpt-5","messages":[{"role":"user","content":"Hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        let request = responses.lock().await.take().unwrap();
+        assert_eq!(request.uri, "/v1/responses");
+        assert_eq!(request.body["input"][0]["role"], "user");
+    }
+
+    #[tokio::test]
     async fn anthropic_count_tokens_uses_native_members_and_model_policy() {
         let (upstream, captured) = start_upstream(json!({"input_tokens": 42})).await;
         let mut config = test_config(&format!("{upstream}/v1"));
@@ -2094,13 +2188,10 @@ providers:
     #[tokio::test]
     async fn providers_lists_active_config_without_exposing_api_keys() {
         let mut config = test_config("https://example.test");
-        config
-            .providers
-            .get_mut("openai")
-            .unwrap()
-            .as_upstream_mut()
-            .unwrap()
-            .api_key = Some("${OPENAI_API_KEY}".into());
+        config.providers.insert("openai".into(), serde_json::from_value(json!({
+            "type":"responses", "baseurl":"https://example.test", "apikey":"${OPENAI_API_KEY}",
+            "extensions":[{"type":"messages","baseurl":"https://example.test/anthropic?key=secret"}]
+        })).unwrap());
         config
             .providers
             .get_mut("anthropic")
@@ -2124,6 +2215,10 @@ providers:
             })
         );
         assert_eq!(body["providers"]["openai"]["apikey"], "***");
+        assert_eq!(
+            body["providers"]["openai"]["extensions"][0]["baseurl"],
+            "https://example.test/anthropic?key=***"
+        );
         assert!(body["providers"]["anthropic"].get("apikey").is_none());
         assert!(!body.to_string().contains("sk-deepseek"));
         assert!(!body.to_string().contains("OPENAI_API_KEY"));

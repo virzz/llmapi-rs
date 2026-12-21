@@ -121,6 +121,7 @@ pub struct UpstreamConfig {
     /// Protocol spoken to the upstream. Never [`Protocol::Lb`]-like.
     pub protocol: Protocol,
     pub base_url: String,
+    pub extensions: Vec<UpstreamExtension>,
     pub api_key: Option<String>,
     pub tools: ProviderTools,
     /// Allowed model IDs. An empty list allows any model.
@@ -134,6 +135,15 @@ pub struct UpstreamConfig {
     /// limits can never advertise one blanket value. An alias key resolves to
     /// the model it points at.
     pub model_metadata: BTreeMap<String, ModelMetadata>,
+}
+
+/// An alternate protocol endpoint sharing the provider's credentials and models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamExtension {
+    #[serde(rename = "type", alias = "upstream")]
+    pub provider_type: Provider,
+    #[serde(rename = "baseurl", alias = "base_url")]
+    pub base_url: String,
 }
 
 /// Standalone tool endpoints enabled for this upstream.
@@ -266,6 +276,10 @@ pub enum ConfigError {
     EmptyProviderApiKey(String),
     #[error("provider `{0}` has an empty baseurl")]
     InvalidBaseUrl(String),
+    #[error("provider `{0}` requires a chat, responses or messages extension, got `{1}`")]
+    InvalidExtension(String, Provider),
+    #[error("provider `{0}` has multiple endpoints for `{1}`")]
+    DuplicateProtocol(String, Protocol),
     #[error("provider `{0}` has an empty model alias or target")]
     InvalidModelAlias(String),
     #[error("provider `{0}` has a zero model context window or token limit")]
@@ -657,6 +671,7 @@ impl std::fmt::Debug for UpstreamConfig {
             .debug_struct("UpstreamConfig")
             .field("protocol", &self.protocol)
             .field("base_url", &self.base_url)
+            .field("extensions", &self.extensions)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
             .field("tools", &self.tools)
             .field("models", &self.models)
@@ -672,6 +687,7 @@ impl Default for UpstreamConfig {
         Self {
             protocol: Protocol::OpenAiChat,
             base_url: String::new(),
+            extensions: Vec::new(),
             api_key: None,
             tools: ProviderTools::default(),
             models: Vec::new(),
@@ -689,6 +705,27 @@ impl UpstreamConfig {
         // certainly unusable.
         if self.base_url.trim().is_empty() {
             return Err(ConfigError::InvalidBaseUrl(name.to_string()));
+        }
+        for (index, extension) in self.extensions.iter().enumerate() {
+            let kind = extension.provider_type;
+            let Some(
+                protocol @ (Protocol::OpenAiChat | Protocol::OpenAiResponses | Protocol::Anthropic),
+            ) = kind.protocol()
+            else {
+                return Err(ConfigError::InvalidExtension(name.to_string(), kind));
+            };
+            if self.protocol == protocol
+                || self.extensions[..index]
+                    .iter()
+                    .any(|other| other.provider_type == kind)
+            {
+                return Err(ConfigError::DuplicateProtocol(name.to_string(), protocol));
+            }
+            if extension.base_url.trim().is_empty() {
+                return Err(ConfigError::InvalidBaseUrl(format!(
+                    "{name}.extensions[{index}]"
+                )));
+            }
         }
         if let Some(key) = self.api_key.as_deref() {
             if key.trim().is_empty() {
@@ -745,6 +782,9 @@ impl UpstreamConfig {
 
     fn normalize(&mut self) {
         self.base_url = self.base_url.trim().trim_end_matches('/').to_string();
+        for extension in &mut self.extensions {
+            extension.base_url = extension.base_url.trim().trim_end_matches('/').to_string();
+        }
         for model in &mut self.models {
             *model = model.trim().to_string();
         }
@@ -862,6 +902,8 @@ struct ProviderConfigRaw {
         deserialize_with = "deserialize_present"
     )]
     base_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    extensions: Option<Option<Vec<UpstreamExtension>>>,
     #[serde(
         rename = "apikey",
         alias = "api_key",
@@ -907,6 +949,9 @@ impl ProviderConfigRaw {
                 if self.base_url.is_some() {
                     return Err("lb provider does not accept `baseurl`".into());
                 }
+                if self.extensions.is_some() {
+                    return Err("set `extensions` on individual lb members".into());
+                }
                 if self.api_key.is_some() {
                     return Err("lb provider does not accept `apikey`".into());
                 }
@@ -947,6 +992,7 @@ impl ProviderConfigRaw {
                 Ok(ProviderConfig::Upstream(UpstreamConfig {
                     protocol,
                     base_url,
+                    extensions: self.extensions.flatten().unwrap_or_default(),
                     api_key: self.api_key.flatten(),
                     tools: self.tools.flatten().unwrap_or_default(),
                     models: self.models.flatten().unwrap_or_default(),
@@ -975,6 +1021,8 @@ struct UpstreamWire<'a> {
     #[serde(rename = "type")]
     provider_type: &'a str,
     baseurl: &'a str,
+    #[serde(skip_serializing_if = "<[UpstreamExtension]>::is_empty")]
+    extensions: &'a [UpstreamExtension],
     #[serde(rename = "apikey", skip_serializing_if = "Option::is_none")]
     api_key: Option<&'a str>,
     #[serde(skip_serializing_if = "ProviderTools::is_default")]
@@ -1005,6 +1053,7 @@ impl Serialize for ProviderConfig {
             Self::Upstream(upstream) => UpstreamWire {
                 provider_type: upstream.protocol.as_str(),
                 baseurl: &upstream.base_url,
+                extensions: &upstream.extensions,
                 api_key: upstream.api_key.as_deref(),
                 tools: upstream.tools,
                 models: &upstream.models,
@@ -1138,6 +1187,67 @@ providers:
         assert_eq!(
             serde_json::from_value::<ProviderConfig>(serialized).unwrap(),
             provider
+        );
+    }
+
+    #[test]
+    fn extensions_round_trip_across_config_formats() {
+        let config = Config::parse(
+            Path::new("config.yaml"),
+            r#"
+default: deepseek
+providers:
+  deepseek:
+    type: responses
+    baseurl: https://api.deepseek.com/v1
+    extensions:
+      - type: messages
+        baseurl: https://api.deepseek.com/anthropic/
+      - type: chat
+        baseurl: https://api.deepseek.com/v1
+"#,
+        )
+        .unwrap();
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            serialized["providers"]["deepseek"]["extensions"],
+            serde_json::json!([
+                {"type":"anthropic","baseurl":"https://api.deepseek.com/anthropic"},
+                {"type":"openai-chat","baseurl":"https://api.deepseek.com/v1"}
+            ])
+        );
+        let saved = toml::to_string(&config).unwrap();
+        assert_eq!(
+            Config::parse(Path::new("config.toml"), &saved)
+                .unwrap()
+                .providers,
+            config.providers
+        );
+    }
+
+    #[test]
+    fn extensions_require_distinct_client_protocols_and_nonempty_urls() {
+        for extensions in [
+            "[{type='openai-responses',baseurl='https://other.test'}]",
+            "[{type='messages',baseurl='https://a.test'}, {type='anthropic',baseurl='https://b.test'}]",
+            "[{type='llmapi',baseurl='https://relay.test'}]",
+            "[{type='messages',baseurl=' '}]",
+        ] {
+            let body = format!(
+                "default='p'\n[providers.p]\ntype='responses'\nbaseurl='https://api.test'\nextensions={extensions}"
+            );
+            assert!(
+                Config::parse(Path::new("config.toml"), &body).is_err(),
+                "{extensions}"
+            );
+        }
+        let group =
+            "type='lb'\nmembers=['p']\nextensions=[{type='messages',baseurl='https://api.test'}]";
+        assert!(
+            toml::from_str::<ProviderConfig>(group)
+                .unwrap_err()
+                .to_string()
+                .contains("extensions")
         );
     }
 

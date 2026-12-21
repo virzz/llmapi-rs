@@ -22,7 +22,8 @@ use super::{
     model::{LLMRequest, LLMResponse},
     models, openrouter,
     protocol::{
-        InputFormat, UpstreamFormat, WebTool, detect_route, is_transparent, upstream_for_input,
+        InputFormat, UpstreamFormat, WebTool, detect_route, endpoint_for_input, is_transparent,
+        upstream_for_input,
     },
     redact,
     server::AppState,
@@ -159,7 +160,7 @@ pub async fn handle_with_websocket(
             );
         }
         let (name, provider) = match state.config.route_provider(route.provider.as_deref()) {
-            Ok((name, provider)) => (name.to_owned(), provider.clone()),
+            Ok((name, provider)) => (name.to_owned(), provider),
             Err(err) => {
                 return protocol_error_response(
                     &route.input,
@@ -177,10 +178,8 @@ pub async fn handle_with_websocket(
                 "invalid_request_error",
             );
         };
-        if !matches!(
-            upstream.protocol,
-            Protocol::OpenAiResponses | Protocol::Llmapi
-        ) {
+        let (protocol, base_url) = endpoint_for_input(upstream, route.input);
+        if !matches!(protocol, Protocol::OpenAiResponses | Protocol::Llmapi) {
             return protocol_error_response(
                 &route.input,
                 StatusCode::BAD_REQUEST,
@@ -188,7 +187,11 @@ pub async fn handle_with_websocket(
                 "invalid_request_error",
             );
         }
-        let upstream = upstream.clone();
+        let upstream = UpstreamConfig {
+            protocol,
+            base_url: base_url.to_owned(),
+            ..upstream.clone()
+        };
         let query = request.uri().query().map(ToString::to_string);
         let Ok(permit) = Arc::clone(&state.ws_permits).try_acquire_owned() else {
             return protocol_error_response(
@@ -223,7 +226,7 @@ pub async fn handle_with_websocket(
         );
     }
     let (provider_name, provider) = match state.config.route_provider(route.provider.as_deref()) {
-        Ok((name, provider)) => (name.to_owned(), provider.clone()),
+        Ok((name, provider)) => (name.to_owned(), provider),
         Err(err) => {
             return protocol_error_response(
                 &route.input,
@@ -365,7 +368,15 @@ pub async fn handle_with_websocket(
         }
     };
     if let InputFormat::Tool(tool) = input {
-        let plan = plan_native_post(tool.path(), upstream, api_key, &headers, query, body, true);
+        let plan = plan_native_post(
+            tool.path(),
+            endpoint_for_input(upstream, input),
+            api_key,
+            &headers,
+            query,
+            body,
+            true,
+        );
         return match send_plan(&state, &provider_name, &plan, None).await {
             Ok(response) => raw_upstream_response(response),
             Err(err) => send_error_response(&input, err, None),
@@ -699,7 +710,10 @@ fn check_request_model(
     body: &[u8],
 ) -> Result<(), ModelCheckError> {
     if input == InputFormat::AnthropicCountTokens
-        && !matches!(upstream.protocol, Protocol::Anthropic | Protocol::Llmapi)
+        && !matches!(
+            endpoint_for_input(upstream, input).0,
+            Protocol::Anthropic | Protocol::Llmapi
+        )
     {
         return Err(ModelCheckError::NotAllowed(
             "count_tokens requires an Anthropic Messages or llmapi provider",
@@ -974,17 +988,17 @@ fn plan_models(
 
 fn plan_native_post(
     path: &str,
-    upstream: &UpstreamConfig,
+    (protocol, base_url): (Protocol, &str),
     api_key: Option<String>,
     client_headers: &HeaderMap,
     query: Option<&str>,
     body: Bytes,
     follow_redirects: bool,
 ) -> RequestPlan {
-    let base = upstream.base_url.trim_end_matches('/');
+    let base = base_url.trim_end_matches('/');
     let base = base.strip_suffix("/v1").unwrap_or(base);
     RequestPlan {
-        protocol: upstream.protocol,
+        protocol,
         method: Method::POST,
         url: upstream_url(base, path, query),
         query: query.map(ToString::to_string),
@@ -1031,10 +1045,11 @@ fn plan_model_request(
         upstream_raw,
         follow_redirects,
     } = request;
+    let (protocol, base_url) = endpoint_for_input(upstream, input);
     if input == InputFormat::AnthropicCountTokens {
         return Ok(plan_native_post(
             "/v1/messages/count_tokens",
-            upstream,
+            (protocol, base_url),
             api_key,
             client_headers,
             query,
@@ -1042,11 +1057,21 @@ fn plan_model_request(
             follow_redirects,
         ));
     }
-    let (upstream_format, path) = upstream_for_input(upstream.protocol, input);
-    let url = upstream_url(&upstream.base_url, path, query);
+    let (upstream_format, path) = upstream_for_input(protocol, input);
+    // Anthropic SDK base URLs such as DeepSeek's /anthropic omit the version.
+    let path = if protocol == Protocol::Anthropic
+        && protocol != upstream.protocol
+        && !base_url.ends_with("/v1")
+        && !base_url.ends_with("/messages")
+    {
+        "/v1/messages"
+    } else {
+        path
+    };
+    let url = upstream_url(base_url, path, query);
     let make =
         |url: String, body: Bytes, derived_headers: HeaderMap, mode: ResponseMode| RequestPlan {
-            protocol: upstream.protocol,
+            protocol,
             method: method.clone(),
             url,
             query: query.map(ToString::to_string),
@@ -1058,10 +1083,10 @@ fn plan_model_request(
             conditional: false,
             follow_redirects,
         };
-    if upstream.protocol != Protocol::Codex && is_transparent(input, upstream_format) {
+    if protocol != Protocol::Codex && is_transparent(input, upstream_format) {
         debug!(target: "llmapi", path, "transparent proxy");
         let mut derived_headers = HeaderMap::new();
-        if upstream_raw && upstream.protocol == Protocol::Llmapi {
+        if upstream_raw && protocol == Protocol::Llmapi {
             derived_headers.insert(
                 RESPONSE_MODE_HEADER,
                 HeaderValue::from_static("upstream_raw"),
@@ -1082,7 +1107,7 @@ fn plan_model_request(
             )));
         }
     };
-    let is_codex = upstream.protocol == Protocol::Codex;
+    let is_codex = protocol == Protocol::Codex;
     let client_stream = input_json["stream"].as_bool().unwrap_or(false);
     let mut upstream_json = if is_codex && input == InputFormat::OpenAiResponses {
         input_json
@@ -1408,7 +1433,7 @@ async fn attempt_member(
         ),
         LbRequest::Tool { tool, query, body } => plan_native_post(
             tool.path(),
-            upstream,
+            endpoint_for_input(upstream, request.input()),
             api_key,
             client_headers,
             *query,

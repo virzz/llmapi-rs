@@ -6,9 +6,13 @@ apikey: ${LLMAPI_API_KEY}
 default: deepseek
 providers:
   deepseek:
-    type: chat
+    type: responses
     baseurl: https://api.deepseek.com/v1
     apikey: ${DEEPSEEK_API_KEY}
+    # Claude uses this endpoint with the same API key and model settings.
+    extensions:
+      - type: messages
+        baseurl: https://api.deepseek.com/anthropic
     # Both standalone tools are billed per successful request with results.
     # Omit either setting to disable that tool.
     tools:
