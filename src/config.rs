@@ -122,6 +122,7 @@ pub struct UpstreamConfig {
     pub protocol: Protocol,
     pub base_url: String,
     pub api_key: Option<String>,
+    pub tools: ProviderTools,
     /// Allowed model IDs. An empty list allows any model.
     pub models: Vec<String>,
     pub instance_id: Option<String>,
@@ -133,6 +134,22 @@ pub struct UpstreamConfig {
     /// limits can never advertise one blanket value. An alias key resolves to
     /// the model it points at.
     pub model_metadata: BTreeMap<String, ModelMetadata>,
+}
+
+/// Standalone tool endpoints enabled for this upstream.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderTools {
+    #[serde(skip_serializing_if = "is_false")]
+    pub search: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub fetch: bool,
+}
+
+impl ProviderTools {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// Per-model catalog metadata for a single model ID in the `/models` catalog,
@@ -641,6 +658,7 @@ impl std::fmt::Debug for UpstreamConfig {
             .field("protocol", &self.protocol)
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
+            .field("tools", &self.tools)
             .field("models", &self.models)
             .field("instance_id", &self.instance_id)
             .field("model_aliases", &self.model_aliases)
@@ -655,6 +673,7 @@ impl Default for UpstreamConfig {
             protocol: Protocol::OpenAiChat,
             base_url: String::new(),
             api_key: None,
+            tools: ProviderTools::default(),
             models: Vec::new(),
             instance_id: None,
             model_aliases: BTreeMap::new(),
@@ -851,6 +870,8 @@ struct ProviderConfigRaw {
     )]
     api_key: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_present")]
+    tools: Option<Option<ProviderTools>>,
+    #[serde(default, deserialize_with = "deserialize_present")]
     models: Option<Option<Vec<String>>>,
     #[serde(default, deserialize_with = "deserialize_present")]
     members: Option<Option<Vec<String>>>,
@@ -889,6 +910,9 @@ impl ProviderConfigRaw {
                 if self.api_key.is_some() {
                     return Err("lb provider does not accept `apikey`".into());
                 }
+                if self.tools.is_some() {
+                    return Err("set `tools` on individual lb members".into());
+                }
                 if self.models.is_some() {
                     return Err("lb provider does not accept `models`".into());
                 }
@@ -924,6 +948,7 @@ impl ProviderConfigRaw {
                     protocol,
                     base_url,
                     api_key: self.api_key.flatten(),
+                    tools: self.tools.flatten().unwrap_or_default(),
                     models: self.models.flatten().unwrap_or_default(),
                     instance_id: self.instance_id,
                     model_aliases: self.model_aliases,
@@ -952,6 +977,8 @@ struct UpstreamWire<'a> {
     baseurl: &'a str,
     #[serde(rename = "apikey", skip_serializing_if = "Option::is_none")]
     api_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "ProviderTools::is_default")]
+    tools: ProviderTools,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     models: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -979,6 +1006,7 @@ impl Serialize for ProviderConfig {
                 provider_type: upstream.protocol.as_str(),
                 baseurl: &upstream.base_url,
                 api_key: upstream.api_key.as_deref(),
+                tools: upstream.tools,
                 models: &upstream.models,
                 instance_id: upstream.instance_id.as_deref(),
                 model_aliases: &upstream.model_aliases,
@@ -1110,6 +1138,29 @@ providers:
         assert_eq!(
             serde_json::from_value::<ProviderConfig>(serialized).unwrap(),
             provider
+        );
+    }
+
+    #[test]
+    fn web_tools_round_trip_under_the_provider_and_belong_to_members() {
+        let provider: ProviderConfig = toml::from_str(
+            "type = 'chat'\nbaseurl = 'https://api.deepseek.com/v1'\n[tools]\nsearch = true\nfetch = true",
+        ).unwrap();
+        let serialized = serde_json::to_value(&provider).unwrap();
+        assert_eq!(
+            serialized["tools"],
+            serde_json::json!({"search": true, "fetch": true})
+        );
+        assert_eq!(
+            toml::from_str::<ProviderConfig>(&toml::to_string(&provider).unwrap()).unwrap(),
+            provider
+        );
+        let group = "type = 'lb'\nmembers = ['deepseek']\n[tools]\nfetch = true";
+        assert!(
+            toml::from_str::<ProviderConfig>(group)
+                .unwrap_err()
+                .to_string()
+                .contains("tools")
         );
     }
 

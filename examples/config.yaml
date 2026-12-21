@@ -9,6 +9,11 @@ providers:
     type: chat
     baseurl: https://api.deepseek.com/v1
     apikey: ${DEEPSEEK_API_KEY}
+    # Both standalone tools are billed per successful request with results.
+    # Omit either setting to disable that tool.
+    tools:
+      search: true
+      fetch: true
     # Optional model aliases and per-model catalog metadata. Catalog fields are
     # only accepted per model: provider-wide `contextWindow`, `maxTokens`,
     # `input` and `reasoning` are ignored.

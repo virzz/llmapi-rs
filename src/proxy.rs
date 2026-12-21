@@ -21,7 +21,9 @@ use super::{
     lb,
     model::{LLMRequest, LLMResponse},
     models, openrouter,
-    protocol::{InputFormat, UpstreamFormat, detect_route, is_transparent, upstream_for_input},
+    protocol::{
+        InputFormat, UpstreamFormat, WebTool, detect_route, is_transparent, upstream_for_input,
+    },
     redact,
     server::AppState,
 };
@@ -98,6 +100,11 @@ enum LbRequest<'a> {
         query: Option<&'a str>,
         codex_client: bool,
     },
+    Tool {
+        tool: WebTool,
+        query: Option<&'a str>,
+        body: Bytes,
+    },
     Generate {
         method: Method,
         query: Option<&'a str>,
@@ -111,6 +118,7 @@ impl LbRequest<'_> {
     fn input(&self) -> InputFormat {
         match self {
             Self::Models { .. } => InputFormat::Models,
+            Self::Tool { tool, .. } => InputFormat::Tool(*tool),
             Self::Generate { input, .. } => *input,
         }
     }
@@ -297,31 +305,39 @@ pub async fn handle_with_websocket(
         }
     };
 
+    let query = query.as_deref();
     if let Some(lb_config) = provider.as_lb() {
         let members = state
             .lb
             .candidates(&provider_name)
             .unwrap_or_else(|| lb_config.members.clone());
-        return lb_dispatch(
-            state,
-            &provider_name,
-            &members,
-            &headers,
+        let request = if let InputFormat::Tool(tool) = input {
+            LbRequest::Tool { tool, query, body }
+        } else {
             LbRequest::Generate {
                 method,
-                query: query.as_deref(),
+                query,
                 input,
                 body,
                 upstream_raw,
-            },
-        )
-        .await;
+            }
+        };
+        return lb_dispatch(state, &provider_name, &members, &headers, request).await;
     }
 
     let upstream = provider
         .as_upstream()
         .expect("non-lb provider resolves to an upstream");
-    if let Err(err) = check_request_model(upstream, &body) {
+    if let InputFormat::Tool(tool) = input {
+        if let Err(message) = tool.check_enabled(upstream.tools) {
+            return protocol_error_response(
+                &input,
+                StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+            );
+        }
+    } else if let Err(err) = check_request_model(upstream, &body) {
         return protocol_error_response(
             &input,
             StatusCode::BAD_REQUEST,
@@ -329,10 +345,6 @@ pub async fn handle_with_websocket(
             "invalid_request_error",
         );
     }
-    let body = match rewrite_model_alias(upstream, &body) {
-        Some(rewritten) => rewritten,
-        None => body,
-    };
     if upstream.protocol == Protocol::Codex && state.codex_headers.is_none() {
         return protocol_error_response(
             &input,
@@ -352,6 +364,14 @@ pub async fn handle_with_websocket(
             );
         }
     };
+    if let InputFormat::Tool(tool) = input {
+        let plan = plan_tool(tool, upstream, api_key, &headers, query, body, true);
+        return match send_plan(&state, &provider_name, &plan, None).await {
+            Ok(response) => raw_upstream_response(response),
+            Err(err) => send_error_response(&input, err, None),
+        };
+    }
+    let body = rewrite_model_alias(upstream, &body).unwrap_or(body);
     let plan = match plan_generate(
         upstream,
         api_key,
@@ -359,7 +379,7 @@ pub async fn handle_with_websocket(
             input,
             client_headers: &headers,
             method,
-            query: query.as_deref(),
+            query,
             body: &body,
             upstream_raw,
             follow_redirects: true,
@@ -938,6 +958,32 @@ fn plan_models(
     }
 }
 
+fn plan_tool(
+    tool: WebTool,
+    upstream: &UpstreamConfig,
+    api_key: Option<String>,
+    client_headers: &HeaderMap,
+    query: Option<&str>,
+    body: Bytes,
+    follow_redirects: bool,
+) -> RequestPlan {
+    let base = upstream.base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    RequestPlan {
+        protocol: upstream.protocol,
+        method: Method::POST,
+        url: upstream_url(base, tool.path(), query),
+        query: query.map(ToString::to_string),
+        api_key,
+        client_headers: client_headers.clone(),
+        derived_headers: HeaderMap::new(),
+        body,
+        mode: ResponseMode::Raw,
+        conditional: false,
+        follow_redirects,
+    }
+}
+
 fn has_client_version(query: Option<&str>) -> bool {
     query.is_some_and(|query| {
         url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "client_version")
@@ -1291,6 +1337,11 @@ async fn attempt_member(
     else {
         return Attempt::Switch("provider is not configured".into());
     };
+    if let LbRequest::Tool { tool, .. } = request
+        && let Err(message) = tool.check_enabled(upstream.tools)
+    {
+        return Attempt::Rejected(message.into());
+    }
     if let LbRequest::Generate { body, .. } = request
         && let Err(err) = check_request_model(upstream, body)
     {
@@ -1315,7 +1366,7 @@ async fn attempt_member(
     };
     let rewritten_body = match request {
         LbRequest::Generate { body, .. } => rewrite_model_alias(upstream, body),
-        LbRequest::Models { .. } => None,
+        LbRequest::Models { .. } | LbRequest::Tool { .. } => None,
     };
     let plan = match request {
         LbRequest::Models {
@@ -1328,6 +1379,15 @@ async fn attempt_member(
             *query,
             *codex_client,
             false,
+            false,
+        ),
+        LbRequest::Tool { tool, query, body } => plan_tool(
+            *tool,
+            upstream,
+            api_key,
+            client_headers,
+            *query,
+            body.clone(),
             false,
         ),
         LbRequest::Generate {
@@ -1392,7 +1452,12 @@ async fn attempt_member(
         }
         Err(SendError::Discovery(message)) => return Attempt::Switch(message),
     };
-    if lb::is_retryable_status(upstream_response.status()) {
+    // Fetch uses 403 for a URL denied by policy. Do not replay it elsewhere.
+    let status = upstream_response.status();
+    if lb::is_retryable_status(status)
+        && !(status == StatusCode::FORBIDDEN
+            && request.input() == InputFormat::Tool(WebTool::Fetch))
+    {
         return Attempt::Switch(format!("upstream status {}", upstream_response.status()));
     }
     info!(
@@ -1410,7 +1475,7 @@ async fn attempt_member(
             rewritten_body.as_deref().unwrap_or(body),
             upstream_response,
         ),
-        LbRequest::Models { .. } => upstream_response,
+        LbRequest::Models { .. } | LbRequest::Tool { .. } => upstream_response,
     };
     Attempt::Response(build_response(plan.mode, upstream_response, &state.client).await)
 }
@@ -1511,7 +1576,9 @@ fn input_to_llm(input: &InputFormat, value: Value) -> Result<LLMRequest, Adapter
         InputFormat::OpenAiChat => OpenAiChatAdapter::to_llm_request(value),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::to_llm_request(value),
         InputFormat::AnthropicMessages => AnthropicAdapter::to_llm_request(value),
-        InputFormat::Models => unreachable!("native requests are forwarded before conversion"),
+        InputFormat::Models | InputFormat::Tool(_) => {
+            unreachable!("native requests are forwarded before conversion")
+        }
     }
 }
 
@@ -1755,7 +1822,10 @@ fn protocol_error_response(
             "type": "error",
             "error": {"type": error_type, "message": message}
         }),
-        InputFormat::OpenAiChat | InputFormat::OpenAiResponses | InputFormat::Models => json!({
+        InputFormat::OpenAiChat
+        | InputFormat::OpenAiResponses
+        | InputFormat::Models
+        | InputFormat::Tool(_) => json!({
             "error": {"message": message, "type": error_type, "param": null, "code": null}
         }),
     };
@@ -1817,7 +1887,9 @@ fn llm_to_input(input: &InputFormat, response: &LLMResponse) -> Result<Value, Ad
         InputFormat::OpenAiChat => OpenAiChatAdapter::from_llm_response(response),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::from_llm_response(response),
         InputFormat::AnthropicMessages => AnthropicAdapter::from_llm_response(response),
-        InputFormat::Models => unreachable!("native responses are forwarded before conversion"),
+        InputFormat::Models | InputFormat::Tool(_) => {
+            unreachable!("native responses are forwarded before conversion")
+        }
     }
 }
 
@@ -1842,7 +1914,9 @@ fn format_stream_events(
         InputFormat::OpenAiChat => OpenAiChatAdapter::format_stream_events(events, state),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::format_stream_events(events, state),
         InputFormat::AnthropicMessages => AnthropicAdapter::format_stream_events(events, state),
-        InputFormat::Models => unreachable!("native responses are forwarded before conversion"),
+        InputFormat::Models | InputFormat::Tool(_) => {
+            unreachable!("native responses are forwarded before conversion")
+        }
     }
 }
 

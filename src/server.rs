@@ -1478,6 +1478,208 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn web_tools_are_opt_in_and_disabled_requests_never_reach_upstreams() {
+        let (upstream, captured) = start_upstream(json!({"results": []})).await;
+        let mut config = test_config(&upstream);
+        config.providers.insert(
+            "fetch-only".into(),
+            toml::from_str(&format!(
+                "type = 'chat'\nbaseurl = '{upstream}'\n[tools]\nsearch = false\nfetch = true"
+            ))
+            .unwrap(),
+        );
+        config.providers.insert(
+            "pool".into(),
+            ProviderConfig::lb(vec!["deepseek".into(), "fetch-only".into()]),
+        );
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+        let search = json!({"query":"rust"});
+        let fetch = json!({"url":"https://example.com"});
+        for (path, body) in [
+            ("/v1/tools/search", &search),
+            ("/tools/fetch", &fetch),
+            ("/fetch-only/tools/search", &search),
+            ("/pool/v1/tools/search", &search),
+        ] {
+            let response = client
+                .post(format!("http://{proxy}{path}"))
+                .json(body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let error = response.json::<Value>().await.unwrap();
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+        }
+        assert!(captured.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_forwards_native_json_without_a_model() {
+        let results = json!({"results": [{
+            "rerank_score": 2.4, "title": "DeepSeek", "url": "https://example.com",
+            "snippet": "摘要", "summary": "长摘要", "content": "正文",
+            "site_name": null, "site_icon": null, "date": null, "authority": -1
+        }]});
+        let (upstream, captured) = start_upstream(results.clone()).await;
+        let config = Config::parse(
+            Path::new("config.toml"),
+            &format!(
+                r#"
+            default = "deepseek"
+            apikey = "proxy-key"
+            [providers.deepseek]
+            type = "chat"
+            baseurl = "{upstream}/v1"
+            apikey = "sk-deepseek"
+            models = ["deepseek-flash"]
+            [providers.deepseek.tools]
+            search = true
+        "#
+            ),
+        )
+        .unwrap();
+        let proxy = start_proxy(config).await;
+        let payload = json!({
+            "query": "模型 site:example.com", "count": 5, "ori_question": null,
+            "localization": "192.0.2.1", "need_content": true
+        });
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/v1/tools/search?key=proxy-key"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap(), results);
+        let request = captured.lock().await;
+        let request = request.as_ref().unwrap();
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(request.uri, "/v1/tools/search");
+        assert_eq!(request.headers["authorization"], "Bearer sk-deepseek");
+        assert_eq!(request.body, payload);
+    }
+
+    #[tokio::test]
+    async fn web_tools_select_pool_members_independently() {
+        let (search, searched) = start_upstream(json!({"results": []})).await;
+        let page = json!({"title": "Example", "content": "# Example\n\n正文"});
+        let (fetch, fetched) = start_upstream(page.clone()).await;
+        let config = Config::parse(
+            Path::new("config.yaml"),
+            &format!(
+                r#"
+default: pool
+providers:
+  reader:
+    type: chat
+    baseurl: {fetch}/v1
+    apikey: sk-fetch
+    tools: {{fetch: true}}
+  finder:
+    type: chat
+    baseurl: {search}
+    apikey: sk-search
+    tools: {{search: true}}
+  pool:
+    type: lb
+    members: [reader, finder]
+"#
+            ),
+        )
+        .unwrap();
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("http://{proxy}/pool/tools/search"))
+            .json(&json!({"query": "rust"}))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"results": []})
+        );
+        let request = searched.lock().await.take().unwrap();
+        assert_eq!(request.uri, "/v1/tools/search");
+        assert_eq!(request.headers["authorization"], "Bearer sk-search");
+
+        let payload = json!({"url":"https://example.com/article?q=1&lang=zh"});
+        let response = client
+            .post(format!("http://{proxy}/v1/tools/fetch"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap(), page);
+        let request = fetched.lock().await.take().unwrap();
+        assert_eq!(request.uri, "/v1/tools/fetch");
+        assert_eq!(request.headers["authorization"], "Bearer sk-fetch");
+        assert_eq!(request.body, payload);
+    }
+
+    #[tokio::test]
+    async fn fetch_policy_rejection_is_final_even_in_a_pool() {
+        let error = json!({"error": {"message":"URL blocked", "type":"invalid_request_error"}});
+        let upstream = start_error_upstream(StatusCode::FORBIDDEN, error.clone()).await;
+        let mut config = test_config(&upstream);
+        config.providers.insert(
+            "reader".into(),
+            serde_json::from_value(json!({
+                "type":"chat", "baseurl":upstream, "tools":{"fetch": true}
+            }))
+            .unwrap(),
+        );
+        config
+            .providers
+            .insert("pool".into(), ProviderConfig::lb(vec!["reader".into()]));
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+        for path in ["/reader/v1/tools/fetch", "/pool/tools/fetch"] {
+            let response = client
+                .post(format!("http://{proxy}{path}"))
+                .json(&json!({"url":"https://example.com"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.json::<Value>().await.unwrap(), error);
+        }
+    }
+
+    #[tokio::test]
+    async fn search_preserves_upstream_errors_and_retry_headers() {
+        let error = json!({"error": {
+            "message": "Too many requests", "type": "rate_limit_error",
+            "param": null, "code": "rate_limit_error"
+        }});
+        let upstream = start_error_upstream(StatusCode::TOO_MANY_REQUESTS, error.clone()).await;
+        let mut config = test_config(&upstream);
+        config.providers.insert(
+            "deepseek".into(),
+            serde_json::from_value(json!({
+                "type": "chat", "baseurl": upstream, "tools": {"search": true}
+            }))
+            .unwrap(),
+        );
+        let proxy = start_proxy(config).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/deepseek/v1/tools/search"))
+            .json(&json!({"query": "rust"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "3");
+        assert_eq!(response.json::<Value>().await.unwrap(), error);
+    }
+
+    #[tokio::test]
     async fn responses_to_default_chat_provider() {
         let (upstream, captured) = start_upstream(json!({
             "id": "chatcmpl_1",

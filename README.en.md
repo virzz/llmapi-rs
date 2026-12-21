@@ -166,9 +166,50 @@ Changing the selected config path requires a restart.
 | OpenAI Chat        | `/chat/completions` | `/{provider}/chat/completions` |
 | OpenAI Responses   | `/responses`        | `/{provider}/responses`        |
 | Anthropic Messages | `/messages`         | `/{provider}/messages`         |
+| DeepSeek Search    | `/tools/search`     | `/{provider}/tools/search`     |
+| DeepSeek Fetch     | `/tools/fetch`      | `/{provider}/tools/fetch`      |
 
-All generation routes also accept `/v1`, as in `/v1/responses` and
+All routes above also accept `/v1`, as in `/v1/responses` and
 `/{provider}/v1/responses`.
+
+Enable [DeepSeek Search and Fetch](https://api-docs.deepseek.com/guides/search/)
+independently under each provider's `tools` table. Both default to disabled.
+Set a flag to `false` or omit it to disable that endpoint. These settings leave
+tool calls in conversations unchanged.
+
+```toml
+[providers.deepseek]
+type = "chat"
+baseurl = "https://api.deepseek.com/v1"
+apikey = "${DEEPSEEK_API_KEY}"
+
+[providers.deepseek.tools]
+search = true
+fetch = true
+```
+
+Configure tools on individual load-balancer members. The pool skips members
+that disable the requested tool. If the selected provider or every member in
+the pool disables it, the proxy returns `400` without contacting an upstream.
+
+`baseurl` also accepts `https://api.deepseek.com`. The proxy forwards
+JSON unchanged. The upstream validates parameters and applies defaults. Search
+returns a `results` array. For Fetch, the upstream retrieves a single page and
+returns its `title` and Markdown `content`. Both endpoints skip model allowlists
+and aliases and require no `model`. DeepSeek bills per successful request with
+results. The proxy excludes both tools from token usage.
+
+```bash
+curl http://127.0.0.1:8080/deepseek/v1/tools/search \
+  -H "Authorization: Bearer $LLMAPI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"DeepSeek site:github.com","count":5,"need_content":true}'
+
+curl http://127.0.0.1:8080/deepseek/v1/tools/fetch \
+  -H "Authorization: Bearer $LLMAPI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://api-docs.deepseek.com/"}'
+```
 
 When the path in front of the endpoint has more than one segment (provider
 names never contain `/`), that prefix is treated as the client's own base path
@@ -338,7 +379,7 @@ llmapi default pool
 llmapi list
 ```
 
-`lb` providers do not accept `baseurl`, `apikey`, or `models`; `members` must be a
+`lb` providers do not accept `baseurl`, `apikey`, `tools`, or `models`. Set `members` to a
 non-empty, ordered list without duplicates. Members must be existing concrete
 providers: unknown names, self references, and nested `lb` providers are
 rejected. A provider referenced by an `lb` group cannot be removed until that group is
@@ -350,7 +391,8 @@ Failover applies only to requests that go through an `lb` group:
 | ------------------------------------------------------------------------ | --------------------------------- |
 | DNS, connection, TLS, send, or response-header transport failure         | try the next member               |
 | 30-second response-header timeout                                        | try the next member               |
-| Upstream `401`, `403`, `408`, `429`, `500..=599`                         | try the next member               |
+| Fetch returns `403` (blocked by upstream policy)                          | return the response immediately   |
+| Other upstream `401`, `403`, `408`, `429`, `500..=599`                   | try the next member               |
 | Missing member credentials                                               | skip the member                   |
 | Requested model excluded by the member's allowlist                       | skip the member                   |
 | Other upstream statuses (for example `400`, `404`, `422`)                | return the response               |

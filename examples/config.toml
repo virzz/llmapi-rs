@@ -22,6 +22,12 @@ apikey = "${DEEPSEEK_API_KEY}"
 # contextWindow = 64000
 # maxTokens = 16384
 
+# Both standalone tools are billed per successful request with results.
+# Omit either setting to disable that tool.
+[providers.deepseek.tools]
+search = true
+fetch = true
+
 [providers.openai]
 type = "responses"
 baseurl = "https://api.openai.com/v1"

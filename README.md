@@ -95,8 +95,39 @@ journalctl --user -u llmapi.service -f
 | OpenAI Chat        | `/chat/completions` | `/{provider}/chat/completions` |
 | OpenAI Responses   | `/responses`        | `/{provider}/responses`        |
 | Anthropic Messages | `/messages`         | `/{provider}/messages`         |
+| DeepSeek Search    | `/tools/search`     | `/{provider}/tools/search`     |
+| DeepSeek Fetch     | `/tools/fetch`      | `/{provider}/tools/fetch`      |
 
-各生成路由均支持 `/v1`，例如 `/v1/responses` 和 `/{provider}/v1/responses`。
+以上路由均支持 `/v1`，例如 `/v1/responses` 和 `/{provider}/v1/responses`。
+
+[DeepSeek 网页搜索与抓取](https://api-docs.deepseek.com/zh-cn/guides/search/) 在每个 provider 的 `tools` 下分别开启。两个开关默认关闭，设为 `false` 或省略即可关闭对应接口，不影响对话中的工具调用。
+
+```toml
+[providers.deepseek]
+type = "chat"
+baseurl = "https://api.deepseek.com/v1"
+apikey = "${DEEPSEEK_API_KEY}"
+
+[providers.deepseek.tools]
+search = true
+fetch = true
+```
+
+负载均衡组只尝试已开启所请求工具的成员。直连的 provider 未开启该工具，或组内所有成员均未开启该工具时，代理返回 `400`，不会请求上游。
+
+`baseurl` 也可填 `https://api.deepseek.com`。代理原样转发 JSON，由上游校验参数并应用默认值。Search 返回 `results` 列表，Fetch 由上游抓取单个网页并返回 `title` 和 Markdown 正文 `content`。两个接口均无需 `model`，不受模型允许列表或别名影响。DeepSeek 对有结果的成功请求按次计费，代理不计入 token 用量。
+
+```bash
+curl http://127.0.0.1:8080/deepseek/v1/tools/search \
+  -H "Authorization: Bearer $LLMAPI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"DeepSeek site:github.com","count":5,"need_content":true}'
+
+curl http://127.0.0.1:8080/deepseek/v1/tools/fetch \
+  -H "Authorization: Bearer $LLMAPI_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://api-docs.deepseek.com/zh-cn/"}'
+```
 
 端点前的路径段多于一个时（provider 名从不包含 `/`），该前缀会被当作客户端自身的基础路径，选择默认 provider。因此 Codex 这类把基础地址指到更深路径的客户端可以直接工作：`/backend-api/codex/v1/models`、`/backend-api/codex/v1/responses` 都路由到默认 provider。只有单段前缀才必须匹配已配置的 provider，否则仍返回 `404 provider not found`。
 
@@ -210,7 +241,7 @@ llmapi default pool
 llmapi list
 ```
 
-`lb` provider 不接受 `baseurl`、`apikey` 或 `models`；`members` 必须是非空、有序且不重复的成员列表。成员必须是现有普通 provider：未知名称、自引用和嵌套 `lb` 都会被拒绝。被 `lb` 引用的 provider 在组被修改或删除前不能删除；删除 `lb` 本身不会删除成员。
+`lb` provider 不接受 `baseurl`、`apikey`、`tools` 或 `models`。`members` 必须是非空、有序且不重复的成员列表。成员必须是现有普通 provider，未知名称、自引用和嵌套 `lb` 都会被拒绝。被 `lb` 引用的 provider 在组被修改或删除前不能删除。删除 `lb` 本身不会删除成员。
 
 故障切换只作用于通过 `lb` 发起的请求：
 
@@ -218,7 +249,8 @@ llmapi list
 | ------------------------------------------------------------ | ------------------------ |
 | DNS、连接、TLS、发送或等待响应头阶段的传输失败               | 尝试下一成员             |
 | 30 秒响应头等待超时                                          | 尝试下一成员             |
-| 上游 `401`、`403`、`408`、`429`、`500..=599`                 | 尝试下一成员             |
+| Fetch 返回 `403`（上游安全策略拒绝）                          | 直接返回该响应           |
+| 其余上游 `401`、`403`、`408`、`429`、`500..=599`             | 尝试下一成员             |
 | 成员凭据缺失                                                 | 跳过该成员               |
 | 请求的模型不在成员的允许列表中                               | 跳过该成员               |
 | 其他上游状态（如 `400`、`404`、`422`）                       | 返回该响应               |

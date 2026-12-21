@@ -1,4 +1,4 @@
-use super::config::Protocol;
+use super::config::{Protocol, ProviderTools};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputFormat {
@@ -6,6 +6,30 @@ pub enum InputFormat {
     OpenAiResponses,
     AnthropicMessages,
     Models,
+    Tool(WebTool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebTool {
+    Search,
+    Fetch,
+}
+
+impl WebTool {
+    pub(crate) const fn path(self) -> &'static str {
+        match self {
+            Self::Search => "/v1/tools/search",
+            Self::Fetch => "/v1/tools/fetch",
+        }
+    }
+
+    pub(crate) fn check_enabled(self, tools: ProviderTools) -> Result<(), &'static str> {
+        match self {
+            Self::Search if !tools.search => Err("search is disabled for this provider"),
+            Self::Fetch if !tools.fetch => Err("fetch is disabled for this provider"),
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +52,7 @@ pub struct Route {
 /// Endpoints llmapi serves, longest first so `/v1/models` wins over `/models`.
 /// A path matches when it ends with one of these suffixes, so everything in
 /// front of it is an optional provider path.
-const ENDPOINTS: [(&str, InputFormat); 8] = [
+const ENDPOINTS: [(&str, InputFormat); 12] = [
     ("/v1/chat/completions", InputFormat::OpenAiChat),
     ("/chat/completions", InputFormat::OpenAiChat),
     ("/v1/responses", InputFormat::OpenAiResponses),
@@ -37,6 +61,10 @@ const ENDPOINTS: [(&str, InputFormat); 8] = [
     ("/messages", InputFormat::AnthropicMessages),
     ("/v1/models", InputFormat::Models),
     ("/models", InputFormat::Models),
+    (WebTool::Search.path(), InputFormat::Tool(WebTool::Search)),
+    ("/tools/search", InputFormat::Tool(WebTool::Search)),
+    (WebTool::Fetch.path(), InputFormat::Tool(WebTool::Fetch)),
+    ("/tools/fetch", InputFormat::Tool(WebTool::Fetch)),
 ];
 
 pub fn detect_route(path: &str) -> Option<Route> {
