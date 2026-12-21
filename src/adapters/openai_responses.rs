@@ -106,7 +106,7 @@ impl RequestAdapter for OpenAiResponsesAdapter {
             LLMProtocol::OpenAiResponses,
             RESPONSES_EXTRA_REQUEST_FIELDS,
             &["verbosity"],
-            &["logprobs"],
+            &["logprobs", "cache_control"],
         )?;
         let (instructions, input) = responses_input_to_value(&request.messages)?;
         let mut value = Map::new();
@@ -655,7 +655,15 @@ impl StreamAdapter for OpenAiResponsesAdapter {
                     };
                     let mut response = response_stream_object(state, status, state.usage.as_ref());
                     if let Some(object) = response.as_object_mut() {
-                        object.extend(metadata.clone());
+                        // Claude's terminal delta describes the stop, not Responses object fields.
+                        object.extend(
+                            metadata
+                                .iter()
+                                .filter(|(key, _)| {
+                                    !matches!(key.as_str(), "stop_sequence" | "stop_details")
+                                })
+                                .map(|(key, value)| (key.clone(), value.clone())),
+                        );
                         if status == "incomplete" {
                             object.insert(
                                 "incomplete_details".into(),
@@ -1418,7 +1426,7 @@ pub(super) fn responses_usage_to_value(usage: &LLMUsage) -> Value {
     } else {
         Extensions::new()
     };
-    let input = usage.input_tokens.unwrap_or(0);
+    let input = usage.inclusive_input_tokens().unwrap_or(0);
     let output = usage.output_tokens.unwrap_or(0);
     value.insert("input_tokens".into(), json!(input));
     value.insert("output_tokens".into(), json!(output));

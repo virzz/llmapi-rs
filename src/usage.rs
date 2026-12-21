@@ -377,6 +377,11 @@ impl Record {
         let reasoning = count(&["thoughtsTokenCount", "total_thought_tokens"])
             .or_else(|| {
                 usage
+                    .pointer("/output_tokens_details/thinking_tokens")?
+                    .as_i64()
+            })
+            .or_else(|| {
+                usage
                     .pointer("/output_tokens_details/reasoning_tokens")?
                     .as_i64()
             })
@@ -745,7 +750,7 @@ mod tests {
         let path = dir.path().join("usage.db");
         let store = Arc::new(Store::new(path.clone()));
         let start = json!({"type":"message_start","message":{"model":"sonnet","usage":{"input_tokens":3,"cache_read_input_tokens":7,"output_tokens":1}}});
-        let delta = json!({"type":"message_delta","usage":{"output_tokens":4}});
+        let delta = json!({"type":"message_delta","usage":{"output_tokens":4,"output_tokens_details":{"thinking_tokens":2}}});
         let body = format!("data: {start}\n\ndata: {delta}\n\ndata: {delta}\n\n");
         let chunks = body
             .as_bytes()
@@ -769,13 +774,14 @@ mod tests {
             .await
             .unwrap();
         let conn = db.connect().unwrap();
-        let mut rows = conn.query("SELECT provider, model, input_tokens, output_tokens, cache_read_tokens FROM token_usage", ()).await.unwrap();
+        let mut rows = conn.query("SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens FROM token_usage", ()).await.unwrap();
         let row = rows.next().await.unwrap().unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "claude");
         assert_eq!(row.get::<String>(1).unwrap(), "sonnet");
         assert_eq!(row.get::<i64>(2).unwrap(), 3);
         assert_eq!(row.get::<i64>(3).unwrap(), 4);
         assert_eq!(row.get::<i64>(4).unwrap(), 7);
+        assert_eq!(row.get::<i64>(5).unwrap(), 2);
         assert!(rows.next().await.unwrap().is_none());
     }
 }

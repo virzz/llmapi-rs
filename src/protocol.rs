@@ -5,6 +5,7 @@ pub enum InputFormat {
     OpenAiChat,
     OpenAiResponses,
     AnthropicMessages,
+    AnthropicCountTokens,
     Models,
     Tool(WebTool),
 }
@@ -52,13 +53,18 @@ pub struct Route {
 /// Endpoints llmapi serves, longest first so `/v1/models` wins over `/models`.
 /// A path matches when it ends with one of these suffixes, so everything in
 /// front of it is an optional provider path.
-const ENDPOINTS: [(&str, InputFormat); 12] = [
+const ENDPOINTS: [(&str, InputFormat); 14] = [
     ("/v1/chat/completions", InputFormat::OpenAiChat),
     ("/chat/completions", InputFormat::OpenAiChat),
     ("/v1/responses", InputFormat::OpenAiResponses),
     ("/responses", InputFormat::OpenAiResponses),
     ("/v1/messages", InputFormat::AnthropicMessages),
     ("/messages", InputFormat::AnthropicMessages),
+    (
+        "/v1/messages/count_tokens",
+        InputFormat::AnthropicCountTokens,
+    ),
+    ("/messages/count_tokens", InputFormat::AnthropicCountTokens),
     ("/v1/models", InputFormat::Models),
     ("/models", InputFormat::Models),
     (WebTool::Search.path(), InputFormat::Tool(WebTool::Search)),

@@ -198,6 +198,7 @@ pub struct StreamState {
     pub pending_content: BTreeMap<usize, LLMContent>,
     pub sequence_number: u64,
     pub finish_reason: Option<LLMFinishReason>,
+    pub message_delta: Extensions,
     pub usage: Option<LLMUsage>,
     /// Unix timestamp pinned when the conversion started, so every chunk of one
     /// response reports the same `created` value.
@@ -213,6 +214,19 @@ impl StreamState {
         self.next_content_index += 1;
         self.content_indices.insert(source_index, index);
         index
+    }
+}
+
+impl LLMUsage {
+    // Anthropic reports uncached input separately. OpenAI includes cache reads
+    // and writes in the input count, with reads also shown in the breakdown.
+    fn inclusive_input_tokens(&self) -> Option<u64> {
+        let input = self.input_tokens?;
+        Some(if self.source == Some(LLMProtocol::AnthropicMessages) {
+            input + self.cache_read_tokens.unwrap_or(0) + self.cache_creation_tokens.unwrap_or(0)
+        } else {
+            input
+        })
     }
 }
 
@@ -378,7 +392,10 @@ fn tools_to_value(tools: &[LLMTool], dialect: ToolDialect) -> Result<Vec<Value>,
 
 fn normalize_builtin_tool_name(name: &str, dialect: ToolDialect) -> &str {
     match (dialect, name) {
-        (ToolDialect::Anthropic, "web_search_20250305") => "web_search",
+        (
+            ToolDialect::Anthropic,
+            "web_search_20250305" | "web_search_20260209" | "web_search_20260318",
+        ) => "web_search",
         (ToolDialect::Anthropic, name) if name.starts_with("computer_") => "computer",
         (ToolDialect::Anthropic, name) if name.starts_with("code_execution_") => "code_interpreter",
         (ToolDialect::Anthropic, name) if name.starts_with("bash_") => "local_shell",
@@ -669,6 +686,15 @@ pub(super) fn validate_request_extras(
     mapped: &[&str],
     intentionally_ignored: &[&str],
 ) -> Result<(), AdapterError> {
+    if request.source == LLMProtocol::AnthropicMessages
+        && target != request.source
+        && request.max_tokens == Some(0)
+    {
+        return Err(AdapterError::Unsupported(
+            "max_tokens=0 requests Claude prompt cache prewarming and requires a Messages upstream"
+                .into(),
+        ));
+    }
     for (name, value) in &request.extra {
         if passthrough.contains(&name.as_str())
             || mapped.contains(&name.as_str())
@@ -743,6 +769,14 @@ mod tests {
         assert_eq!(anthropic[0]["type"], "web_search_20250305");
         assert_eq!(anthropic[0]["name"], "web_search");
         assert_eq!(anthropic[0]["allowed_domains"][0], "example.test");
+        let search = tools_from_anthropic(&json!([{
+            "type":"web_search_20260318", "name":"web_search", "allowed_domains":["example.test"]
+        }]))
+        .unwrap();
+        assert_eq!(
+            tools_to_openai_responses(&search).unwrap()[0],
+            json!({"type":"web_search","filters":{"allowed_domains":["example.test"]}})
+        );
 
         let computer = tools_from_anthropic(&json!([{
             "type": "computer_20250124",

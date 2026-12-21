@@ -94,13 +94,20 @@ pub fn apply_protocol_headers(headers: &mut HeaderMap, protocol: Protocol, sourc
         }
     }
 
+    if matches!(protocol, Protocol::Anthropic | Protocol::Llmapi) {
+        for name in [
+            "anthropic-version",
+            "anthropic-beta",
+            "anthropic-workspace-id",
+            "anthropic-user-profile-id",
+        ] {
+            if let Some(value) = source.get(name) {
+                headers.insert(name, value.clone());
+            }
+        }
+    }
     match protocol {
         Protocol::Anthropic => {
-            for name in ["anthropic-version", "anthropic-beta"] {
-                if let Some(value) = source.get(name) {
-                    headers.insert(name, value.clone());
-                }
-            }
             if !headers.contains_key("anthropic-version") {
                 headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
             }
@@ -118,14 +125,7 @@ pub fn apply_protocol_headers(headers: &mut HeaderMap, protocol: Protocol, sourc
             }
         }
         Protocol::Llmapi => {
-            for name in [
-                "anthropic-version",
-                "anthropic-beta",
-                "openai-beta",
-                "session-id",
-                "thread-id",
-                "user-agent",
-            ] {
+            for name in ["openai-beta", "session-id", "thread-id", "user-agent"] {
                 if let Some(value) = source.get(name) {
                     headers.insert(name, value.clone());
                 }

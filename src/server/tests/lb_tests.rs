@@ -100,7 +100,7 @@ fn config_with(members: &[&str], upstreams: &[(&str, &str, Protocol)]) -> Config
 }
 
 fn chat_payload() -> Value {
-    json!({"model": "shared-model", "messages": [{"role": "user", "content": "hi"}]})
+    json!({"model": "shared-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]})
 }
 
 async fn post_chat(path: String) -> reqwest::Response {

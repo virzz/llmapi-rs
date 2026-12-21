@@ -14,8 +14,10 @@ use super::super::{
 };
 
 const ANTHROPIC_EXTRA_REQUEST_FIELDS: &[&str] = &[
+    "cache_control",
     "container",
     "context_management",
+    "diagnostics",
     "inference_geo",
     "mcp_servers",
     "service_tier",
@@ -31,6 +33,11 @@ impl RequestAdapter for AnthropicAdapter {
             .as_str()
             .ok_or(AdapterError::MissingField("model"))?
             .to_string();
+        let max_tokens = value
+            .get("max_tokens")
+            .ok_or(AdapterError::MissingField("max_tokens"))?
+            .as_u64()
+            .ok_or(AdapterError::InvalidField("max_tokens"))?;
         let mut messages = Vec::new();
         if let Some(system) = value.get("system").filter(|value| !value.is_null()) {
             messages.push(LLMMessage {
@@ -47,9 +54,11 @@ impl RequestAdapter for AnthropicAdapter {
         {
             messages.push(LLMMessage {
                 source: Some(LLMProtocol::AnthropicMessages),
-                role: match item["role"].as_str().unwrap_or("user") {
-                    "assistant" => LLMRole::Assistant,
-                    _ => LLMRole::User,
+                role: match item["role"].as_str() {
+                    Some("assistant") => LLMRole::Assistant,
+                    Some("system") => LLMRole::System,
+                    Some("user") => LLMRole::User,
+                    _ => return Err(AdapterError::InvalidField("messages.role")),
                 },
                 content: anthropic_content_from_value(&item["content"]),
                 name: None,
@@ -58,7 +67,10 @@ impl RequestAdapter for AnthropicAdapter {
         }
         let reasoning = match (
             value.get("thinking").cloned(),
-            value["output_config"].get("effort").cloned(),
+            value["output_config"]
+                .get("effort")
+                .filter(|v| !v.is_null())
+                .cloned(),
         ) {
             (Some(mut thinking), Some(effort)) => {
                 thinking["effort"] = effort;
@@ -68,17 +80,24 @@ impl RequestAdapter for AnthropicAdapter {
             (None, Some(effort)) => Some(json!({"effort": effort})),
             (None, None) => None,
         };
-        let response_format = value["output_config"]
+        let mut response_format = value["output_config"]
             .get("format")
-            .cloned()
-            .or_else(|| value.get("output_format").cloned());
+            .or_else(|| value.get("output_format"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        // Both OpenAI dialects require a name for a JSON schema. Claude has no name field.
+        if let Some(Value::Object(format)) = &mut response_format
+            && format.get("type").and_then(Value::as_str) == Some("json_schema")
+        {
+            format.entry("name").or_insert_with(|| json!("response"));
+        }
 
         Ok(LLMRequest {
             source: LLMProtocol::AnthropicMessages,
             model,
             messages,
             temperature: value["temperature"].as_f64(),
-            max_tokens: value["max_tokens"].as_u64(),
+            max_tokens: Some(max_tokens),
             top_p: value["top_p"].as_f64(),
             stop: value.get("stop_sequences").cloned(),
             stream: value["stream"].as_bool().unwrap_or(false),
@@ -160,20 +179,55 @@ impl RequestAdapter for AnthropicAdapter {
                 Value::Array(super::tools_to_anthropic(&request.tools)?),
             );
         }
-        if let Some(choice) = &request.tool_choice {
+        let choice = request.tool_choice.as_ref().or_else(|| {
+            (!request.tools.is_empty() && request.parallel_tool_calls == Some(false))
+                .then_some(&LLMToolChoice::Auto)
+        });
+        if let Some(choice) = choice {
             let mut choice = anthropic_tool_choice_to_value(choice);
-            if let Some(parallel) = request.parallel_tool_calls {
+            if let Some(parallel) = request.parallel_tool_calls
+                && choice["type"] != "none"
+            {
                 choice["disable_parallel_tool_use"] = json!(!parallel);
             }
             value.insert("tool_choice".into(), choice);
         }
         let mut output_config = Map::new();
         if let Some(format) = &request.response_format {
-            output_config.insert("format".into(), format.clone());
+            match format["type"].as_str() {
+                Some("text") => {}
+                Some("json_schema") => {
+                    let schema = format
+                        .get("schema")
+                        .ok_or(AdapterError::MissingField("format.schema"))?;
+                    output_config.insert(
+                        "format".into(),
+                        json!({"type":"json_schema","schema":schema}),
+                    );
+                }
+                _ => {
+                    return Err(AdapterError::Unsupported(
+                        "Claude structured output requires a JSON schema".into(),
+                    ));
+                }
+            }
         }
         if let Some(reasoning) = &request.reasoning {
-            if let Some(effort) = reasoning.get("effort") {
-                output_config.insert("effort".into(), effort.clone());
+            if let Some(effort) = reasoning["effort"].as_str() {
+                match effort {
+                    "none" => {}
+                    "minimal" => {
+                        output_config.insert("effort".into(), json!("low"));
+                    }
+                    "low" | "medium" | "high" | "xhigh" | "max" => {
+                        output_config.insert("effort".into(), json!(effort));
+                    }
+                    _ => {
+                        return Err(AdapterError::Unsupported(format!(
+                            "unsupported Claude effort: {effort}"
+                        )));
+                    }
+                }
             }
             let thinking = if request.source == LLMProtocol::AnthropicMessages {
                 let mut thinking = reasoning.clone();
@@ -385,9 +439,16 @@ impl StreamAdapter for AnthropicAdapter {
                 events.push(LLMStreamEvent::ContentEnd { index });
             }
             "message_delta" => {
-                state.finish_reason = value["delta"]["stop_reason"]
-                    .as_str()
-                    .map(parse_anthropic_finish_reason);
+                if let Some(reason) = value["delta"]["stop_reason"].as_str() {
+                    state.finish_reason = Some(parse_anthropic_finish_reason(reason));
+                }
+                if let Some(delta) = value["delta"].as_object() {
+                    copy_selected(
+                        &mut state.message_delta,
+                        delta,
+                        &["stop_details", "stop_sequence", "container"],
+                    );
+                }
                 if let Some(usage) = value.get("usage").and_then(anthropic_usage_from_value) {
                     merge_usage(&mut state.usage, &usage);
                     events.push(LLMStreamEvent::Usage {
@@ -402,7 +463,7 @@ impl StreamAdapter for AnthropicAdapter {
                 events.push(LLMStreamEvent::MessageEnd {
                     finish_reason: state.finish_reason,
                     usage: state.usage.clone(),
-                    metadata: Extensions::new(),
+                    metadata: std::mem::take(&mut state.message_delta),
                 });
                 state.ended = true;
             }
@@ -518,14 +579,19 @@ impl StreamAdapter for AnthropicAdapter {
                             json!({"type": "content_block_stop", "index": index}),
                         ));
                     }
-                    let mut delta = metadata.clone();
+                    let mut delta = Map::new();
+                    copy_selected(
+                        &mut delta,
+                        metadata,
+                        &["stop_details", "stop_sequence", "container"],
+                    );
                     delta.insert(
                         "stop_reason".into(),
                         finish_reason
                             .map(anthropic_finish_reason_to_value)
                             .unwrap_or_else(|| json!("end_turn")),
                     );
-                    delta.insert("stop_sequence".into(), Value::Null);
+                    delta.entry("stop_sequence").or_insert(Value::Null);
                     let usage = state
                         .usage
                         .as_ref()
@@ -576,7 +642,7 @@ fn anthropic_content_from_value(value: &Value) -> Vec<LLMContent> {
         .into_iter()
         .flatten()
         .map(|block| {
-            let metadata = extensions_without(
+            let mut metadata = extensions_without(
                 block,
                 &[
                     "type",
@@ -608,14 +674,19 @@ fn anthropic_content_from_value(value: &Value) -> Vec<LLMContent> {
                     source: anthropic_source_from_value(&block["source"]),
                     detail: None,
                 },
-                "document" => LLMContentKind::File {
-                    source: anthropic_source_from_value(&block["source"]),
-                    filename: block["title"].as_str().map(ToString::to_string),
-                    media_type: block["source"]["media_type"]
-                        .as_str()
-                        .map(ToString::to_string),
-                },
-                "tool_use" | "server_tool_use" => LLMContentKind::ToolCall {
+                "document" => {
+                    if let Some(citations) = block.get("citations") {
+                        metadata.insert("citations".into(), citations.clone());
+                    }
+                    LLMContentKind::File {
+                        source: anthropic_source_from_value(&block["source"]),
+                        filename: block["title"].as_str().map(ToString::to_string),
+                        media_type: block["source"]["media_type"]
+                            .as_str()
+                            .map(ToString::to_string),
+                    }
+                }
+                "tool_use" => LLMContentKind::ToolCall {
                     id: block["id"].as_str().map(ToString::to_string),
                     name: block["name"].as_str().unwrap_or_default().to_string(),
                     arguments: block.get("input").cloned().unwrap_or_else(|| json!({})),
@@ -804,7 +875,7 @@ fn anthropic_messages_to_value(
     let mut system = Vec::new();
     let mut output: Vec<Value> = Vec::new();
     for message in messages {
-        if matches!(message.role, LLMRole::System | LLMRole::Developer) {
+        if output.is_empty() && matches!(message.role, LLMRole::System | LLMRole::Developer) {
             system.extend(
                 message
                     .content
@@ -814,10 +885,10 @@ fn anthropic_messages_to_value(
             );
             continue;
         }
-        let role = if message.role == LLMRole::Assistant {
-            "assistant"
-        } else {
-            "user"
+        let role = match message.role {
+            LLMRole::Assistant => "assistant",
+            LLMRole::System | LLMRole::Developer => "system",
+            LLMRole::User | LLMRole::Tool => "user",
         };
         let content = message
             .content
@@ -865,6 +936,13 @@ fn anthropic_source_to_value(source: &LLMMediaSource) -> Value {
             } else {
                 json!({"type": "url", "url": url})
             }
+        }
+        LLMMediaSource::Data { data, media_type }
+            if media_type.as_deref() == Some("text/plain") =>
+        {
+            json!({
+                "type":"text", "media_type":"text/plain", "data":data
+            })
         }
         LLMMediaSource::Data { data, media_type } => json!({
             "type": "base64",
@@ -934,14 +1012,14 @@ pub(super) fn anthropic_usage_from_value(value: &Value) -> Option<LLMUsage> {
     let object = value.as_object()?;
     let input = value["input_tokens"].as_u64();
     let output = value["output_tokens"].as_u64();
-    Some(LLMUsage {
+    let mut usage = LLMUsage {
         source: Some(LLMProtocol::AnthropicMessages),
         input_tokens: input,
         output_tokens: output,
-        total_tokens: input.zip(output).map(|(input, output)| input + output),
+        total_tokens: None,
         cache_read_tokens: value["cache_read_input_tokens"].as_u64(),
         cache_creation_tokens: value["cache_creation_input_tokens"].as_u64(),
-        reasoning_tokens: None,
+        reasoning_tokens: value["output_tokens_details"]["thinking_tokens"].as_u64(),
         input_audio_tokens: None,
         output_audio_tokens: None,
         accepted_prediction_tokens: None,
@@ -959,7 +1037,12 @@ pub(super) fn anthropic_usage_from_value(value: &Value) -> Option<LLMUsage> {
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
-    })
+    };
+    usage.total_tokens = usage
+        .inclusive_input_tokens()
+        .zip(output)
+        .map(|(i, o)| i + o);
+    Some(usage)
 }
 
 pub(super) fn anthropic_usage_to_value(usage: &LLMUsage) -> Value {
@@ -968,10 +1051,14 @@ pub(super) fn anthropic_usage_to_value(usage: &LLMUsage) -> Value {
     } else {
         Extensions::new()
     };
-    value.insert(
-        "input_tokens".into(),
-        json!(usage.input_tokens.unwrap_or(0)),
-    );
+    let mut input = usage.input_tokens.unwrap_or(0);
+    if matches!(
+        usage.source,
+        Some(LLMProtocol::OpenAiChat | LLMProtocol::OpenAiResponses)
+    ) {
+        input = input.saturating_sub(usage.cache_read_tokens.unwrap_or(0));
+    }
+    value.insert("input_tokens".into(), json!(input));
     value.insert(
         "output_tokens".into(),
         json!(usage.output_tokens.unwrap_or(0)),
@@ -981,6 +1068,11 @@ pub(super) fn anthropic_usage_to_value(usage: &LLMUsage) -> Value {
     }
     if let Some(tokens) = usage.cache_creation_tokens {
         value.insert("cache_creation_input_tokens".into(), json!(tokens));
+    }
+    if let Some(tokens) = usage.reasoning_tokens {
+        value
+            .entry("output_tokens_details")
+            .or_insert_with(|| json!({}))["thinking_tokens"] = json!(tokens);
     }
     Value::Object(value)
 }
@@ -1059,6 +1151,12 @@ fn merge_usage(current: &mut Option<LLMUsage>, update: &LLMUsage) {
         target.rejected_prediction_tokens = update.rejected_prediction_tokens;
     }
     target.extra.extend(update.extra.clone());
+    if target.source == Some(LLMProtocol::AnthropicMessages) {
+        target.total_tokens = target
+            .inclusive_input_tokens()
+            .zip(target.output_tokens)
+            .map(|(i, o)| i + o);
+    }
 }
 
 fn normalize_stop_sequences(value: &Value) -> Value {
@@ -1155,6 +1253,75 @@ mod tests {
             request.messages[3].content[0].kind,
             LLMContentKind::ToolResult { .. }
         ));
+    }
+
+    #[test]
+    fn server_side_tools_keep_their_identity_when_continuing_a_paused_turn() {
+        let content = json!([{"type":"server_tool_use", "id":"srvtoolu_1", "name":"web_search","input":{"query":"Rust"}}]);
+        let response = AnthropicAdapter::to_llm_response(json!({
+            "id":"msg_1", "model":"claude", "content":content, "stop_reason":"pause_turn"
+        }))
+        .unwrap();
+        let output = AnthropicAdapter::from_llm_response(&response).unwrap();
+        assert_eq!(output["content"], content);
+        assert_eq!(output["stop_reason"], "pause_turn");
+    }
+
+    #[test]
+    fn messages_preserve_system_turns_cache_settings_and_document_sources() {
+        let document = json!({"type":"document", "source":{"type":"text","media_type":"text/plain","data":"Notes"}, "citations":{"enabled":true}});
+        let request = AnthropicAdapter::to_llm_request(json!({
+            "model":"claude", "max_tokens":128, "system":"Initial instructions",
+            "cache_control":{"type":"ephemeral","ttl":"1h"},
+            "messages":[{"role":"user","content":[document]}, {"role":"system","content":"Use the notes"}]
+        })).unwrap();
+        let output = AnthropicAdapter::from_llm_request(&request).unwrap();
+        assert_eq!(output["cache_control"]["ttl"], "1h");
+        assert_eq!(output["messages"][0]["content"][0], document);
+        assert_eq!(output["messages"][1]["role"], "system");
+    }
+
+    #[test]
+    fn openai_request_maps_parallel_tools_and_omits_non_claude_output_options() {
+        use crate::adapters::openai_responses::OpenAiResponsesAdapter;
+        let mut request = OpenAiResponsesAdapter::to_llm_request(json!({
+            "model":"claude", "input":"hi", "reasoning":{"effort":"none"},
+            "tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}],
+            "parallel_tool_calls":false, "text":{"format":{"type":"text"}}
+        }))
+        .unwrap();
+        let output = AnthropicAdapter::from_llm_request(&request).unwrap();
+        assert_eq!(
+            output["tool_choice"],
+            json!({"type":"auto","disable_parallel_tool_use":true})
+        );
+        assert_eq!(output["thinking"], json!({"type":"disabled"}));
+        assert!(output.get("output_config").is_none());
+        request.tool_choice = Some(LLMToolChoice::None);
+        assert_eq!(
+            AnthropicAdapter::from_llm_request(&request).unwrap()["tool_choice"],
+            json!({"type":"none"})
+        );
+    }
+
+    #[test]
+    fn message_delta_retains_the_matched_stop_sequence() {
+        let mut state = StreamState::default();
+        let delta = json!({"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"},"usage":{"output_tokens":2}});
+        let mut events =
+            AnthropicAdapter::parse_stream_event(&SseEvent::json(None, &delta), &mut state)
+                .unwrap();
+        events.extend(
+            AnthropicAdapter::parse_stream_event(
+                &SseEvent::json(None, &json!({"type":"message_stop"})),
+                &mut state,
+            )
+            .unwrap(),
+        );
+        let output =
+            AnthropicAdapter::format_stream_events(&events, &mut StreamState::default()).unwrap();
+        let value: Value = serde_json::from_str(&output[0].data).unwrap();
+        assert_eq!(value["delta"]["stop_sequence"], "END");
     }
 
     #[test]

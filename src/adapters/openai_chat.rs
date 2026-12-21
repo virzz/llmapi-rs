@@ -123,7 +123,7 @@ impl RequestAdapter for OpenAiChatAdapter {
             LLMProtocol::OpenAiChat,
             CHAT_EXTRA_REQUEST_FIELDS,
             &[],
-            &["include"],
+            &["include", "cache_control"],
         )?;
         let messages = request
             .messages
@@ -1300,7 +1300,7 @@ pub(super) fn chat_usage_to_value(usage: &LLMUsage) -> Value {
     } else {
         Extensions::new()
     };
-    let input = usage.input_tokens.unwrap_or(0);
+    let input = usage.inclusive_input_tokens().unwrap_or(0);
     let output = usage.output_tokens.unwrap_or(0);
     value.insert("prompt_tokens".into(), json!(input));
     value.insert("completion_tokens".into(), json!(output));

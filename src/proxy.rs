@@ -105,7 +105,7 @@ enum LbRequest<'a> {
         query: Option<&'a str>,
         body: Bytes,
     },
-    Generate {
+    Model {
         method: Method,
         query: Option<&'a str>,
         input: InputFormat,
@@ -119,7 +119,7 @@ impl LbRequest<'_> {
         match self {
             Self::Models { .. } => InputFormat::Models,
             Self::Tool { tool, .. } => InputFormat::Tool(*tool),
-            Self::Generate { input, .. } => *input,
+            Self::Model { input, .. } => *input,
         }
     }
 }
@@ -314,7 +314,7 @@ pub async fn handle_with_websocket(
         let request = if let InputFormat::Tool(tool) = input {
             LbRequest::Tool { tool, query, body }
         } else {
-            LbRequest::Generate {
+            LbRequest::Model {
                 method,
                 query,
                 input,
@@ -337,7 +337,7 @@ pub async fn handle_with_websocket(
                 "invalid_request_error",
             );
         }
-    } else if let Err(err) = check_request_model(upstream, &body) {
+    } else if let Err(err) = check_request_model(upstream, input, &body) {
         return protocol_error_response(
             &input,
             StatusCode::BAD_REQUEST,
@@ -365,17 +365,17 @@ pub async fn handle_with_websocket(
         }
     };
     if let InputFormat::Tool(tool) = input {
-        let plan = plan_tool(tool, upstream, api_key, &headers, query, body, true);
+        let plan = plan_native_post(tool.path(), upstream, api_key, &headers, query, body, true);
         return match send_plan(&state, &provider_name, &plan, None).await {
             Ok(response) => raw_upstream_response(response),
             Err(err) => send_error_response(&input, err, None),
         };
     }
     let body = rewrite_model_alias(upstream, &body).unwrap_or(body);
-    let plan = match plan_generate(
+    let plan = match plan_model_request(
         upstream,
         api_key,
-        GenerateRequest {
+        ModelRequest {
             input,
             client_headers: &headers,
             method,
@@ -399,8 +399,11 @@ pub async fn handle_with_websocket(
         status = %upstream_response.status(),
         "upstream response received"
     );
-    let upstream_response =
-        crate::usage::observe(&state.usage, &provider_name, &body, upstream_response);
+    let upstream_response = if input == InputFormat::AnthropicCountTokens {
+        upstream_response
+    } else {
+        crate::usage::observe(&state.usage, &provider_name, &body, upstream_response)
+    };
     build_response(plan.mode, upstream_response, &state.client).await
 }
 
@@ -535,7 +538,7 @@ async fn proxy_websocket(
                 };
                 if let Some(payload) = payload
                     && websocket_requires_model_check(payload)
-                    && let Err(reason) = check_request_model(&upstream, payload)
+                    && let Err(reason) = check_request_model(&upstream, InputFormat::OpenAiResponses, payload)
                 {
                     return End::Policy(reason.message());
                 }
@@ -690,7 +693,18 @@ fn rewrite_model_alias(upstream: &UpstreamConfig, body: &[u8]) -> Option<Bytes> 
     serde_json::to_vec(&value).ok().map(Bytes::from)
 }
 
-fn check_request_model(upstream: &UpstreamConfig, body: &[u8]) -> Result<(), ModelCheckError> {
+fn check_request_model(
+    upstream: &UpstreamConfig,
+    input: InputFormat,
+    body: &[u8],
+) -> Result<(), ModelCheckError> {
+    if input == InputFormat::AnthropicCountTokens
+        && !matches!(upstream.protocol, Protocol::Anthropic | Protocol::Llmapi)
+    {
+        return Err(ModelCheckError::NotAllowed(
+            "count_tokens requires an Anthropic Messages or llmapi provider",
+        ));
+    }
     if upstream.models.is_empty() {
         return Ok(());
     }
@@ -958,8 +972,8 @@ fn plan_models(
     }
 }
 
-fn plan_tool(
-    tool: WebTool,
+fn plan_native_post(
+    path: &str,
     upstream: &UpstreamConfig,
     api_key: Option<String>,
     client_headers: &HeaderMap,
@@ -972,7 +986,7 @@ fn plan_tool(
     RequestPlan {
         protocol: upstream.protocol,
         method: Method::POST,
-        url: upstream_url(base, tool.path(), query),
+        url: upstream_url(base, path, query),
         query: query.map(ToString::to_string),
         api_key,
         client_headers: client_headers.clone(),
@@ -990,7 +1004,7 @@ fn has_client_version(query: Option<&str>) -> bool {
     })
 }
 
-struct GenerateRequest<'a> {
+struct ModelRequest<'a> {
     input: InputFormat,
     client_headers: &'a HeaderMap,
     method: Method,
@@ -1003,12 +1017,12 @@ struct GenerateRequest<'a> {
 /// A request/conversion error that is returned to the client without failover.
 type PlanFailure = Box<Response<Body>>;
 
-fn plan_generate(
+fn plan_model_request(
     upstream: &UpstreamConfig,
     api_key: Option<String>,
-    request: GenerateRequest<'_>,
+    request: ModelRequest<'_>,
 ) -> Result<RequestPlan, PlanFailure> {
-    let GenerateRequest {
+    let ModelRequest {
         input,
         client_headers,
         method,
@@ -1017,6 +1031,17 @@ fn plan_generate(
         upstream_raw,
         follow_redirects,
     } = request;
+    if input == InputFormat::AnthropicCountTokens {
+        return Ok(plan_native_post(
+            "/v1/messages/count_tokens",
+            upstream,
+            api_key,
+            client_headers,
+            query,
+            body.clone(),
+            follow_redirects,
+        ));
+    }
     let (upstream_format, path) = upstream_for_input(upstream.protocol, input);
     let url = upstream_url(&upstream.base_url, path, query);
     let make =
@@ -1342,8 +1367,8 @@ async fn attempt_member(
     {
         return Attempt::Rejected(message.into());
     }
-    if let LbRequest::Generate { body, .. } = request
-        && let Err(err) = check_request_model(upstream, body)
+    if let LbRequest::Model { body, input, .. } = request
+        && let Err(err) = check_request_model(upstream, *input, body)
     {
         return match err {
             // A malformed body is not member-specific: fail it immediately
@@ -1365,7 +1390,7 @@ async fn attempt_member(
         Err(err) => return Attempt::Switch(format!("credentials unavailable: {err}")),
     };
     let rewritten_body = match request {
-        LbRequest::Generate { body, .. } => rewrite_model_alias(upstream, body),
+        LbRequest::Model { body, .. } => rewrite_model_alias(upstream, body),
         LbRequest::Models { .. } | LbRequest::Tool { .. } => None,
     };
     let plan = match request {
@@ -1381,8 +1406,8 @@ async fn attempt_member(
             false,
             false,
         ),
-        LbRequest::Tool { tool, query, body } => plan_tool(
-            *tool,
+        LbRequest::Tool { tool, query, body } => plan_native_post(
+            tool.path(),
             upstream,
             api_key,
             client_headers,
@@ -1390,7 +1415,7 @@ async fn attempt_member(
             body.clone(),
             false,
         ),
-        LbRequest::Generate {
+        LbRequest::Model {
             method,
             query,
             input,
@@ -1398,10 +1423,10 @@ async fn attempt_member(
             upstream_raw,
         } => {
             let body = rewritten_body.as_ref().unwrap_or(body);
-            match plan_generate(
+            match plan_model_request(
                 upstream,
                 api_key,
-                GenerateRequest {
+                ModelRequest {
                     input: *input,
                     client_headers,
                     method: method.clone(),
@@ -1469,7 +1494,11 @@ async fn attempt_member(
         "load balancer member responded"
     );
     let upstream_response = match request {
-        LbRequest::Generate { body, .. } => crate::usage::observe(
+        LbRequest::Model {
+            input: InputFormat::AnthropicCountTokens,
+            ..
+        } => upstream_response,
+        LbRequest::Model { body, .. } => crate::usage::observe(
             &state.usage,
             member,
             rewritten_body.as_deref().unwrap_or(body),
@@ -1576,7 +1605,7 @@ fn input_to_llm(input: &InputFormat, value: Value) -> Result<LLMRequest, Adapter
         InputFormat::OpenAiChat => OpenAiChatAdapter::to_llm_request(value),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::to_llm_request(value),
         InputFormat::AnthropicMessages => AnthropicAdapter::to_llm_request(value),
-        InputFormat::Models | InputFormat::Tool(_) => {
+        InputFormat::Models | InputFormat::AnthropicCountTokens | InputFormat::Tool(_) => {
             unreachable!("native requests are forwarded before conversion")
         }
     }
@@ -1818,7 +1847,7 @@ fn protocol_error_response(
     error_type: &str,
 ) -> Response<Body> {
     let value = match input {
-        InputFormat::AnthropicMessages => json!({
+        InputFormat::AnthropicMessages | InputFormat::AnthropicCountTokens => json!({
             "type": "error",
             "error": {"type": error_type, "message": message}
         }),
@@ -1887,7 +1916,7 @@ fn llm_to_input(input: &InputFormat, response: &LLMResponse) -> Result<Value, Ad
         InputFormat::OpenAiChat => OpenAiChatAdapter::from_llm_response(response),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::from_llm_response(response),
         InputFormat::AnthropicMessages => AnthropicAdapter::from_llm_response(response),
-        InputFormat::Models | InputFormat::Tool(_) => {
+        InputFormat::Models | InputFormat::AnthropicCountTokens | InputFormat::Tool(_) => {
             unreachable!("native responses are forwarded before conversion")
         }
     }
@@ -1914,7 +1943,7 @@ fn format_stream_events(
         InputFormat::OpenAiChat => OpenAiChatAdapter::format_stream_events(events, state),
         InputFormat::OpenAiResponses => OpenAiResponsesAdapter::format_stream_events(events, state),
         InputFormat::AnthropicMessages => AnthropicAdapter::format_stream_events(events, state),
-        InputFormat::Models | InputFormat::Tool(_) => {
+        InputFormat::Models | InputFormat::AnthropicCountTokens | InputFormat::Tool(_) => {
             unreachable!("native responses are forwarded before conversion")
         }
     }

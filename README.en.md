@@ -166,11 +166,32 @@ Changing the selected config path requires a restart.
 | OpenAI Chat        | `/chat/completions` | `/{provider}/chat/completions` |
 | OpenAI Responses   | `/responses`        | `/{provider}/responses`        |
 | Anthropic Messages | `/messages`         | `/{provider}/messages`         |
+| Anthropic Token Count | `/messages/count_tokens` | `/{provider}/messages/count_tokens` |
 | DeepSeek Search    | `/tools/search`     | `/{provider}/tools/search`     |
 | DeepSeek Fetch     | `/tools/fetch`      | `/{provider}/tools/fetch`      |
 
 All routes above also accept `/v1`, as in `/v1/responses` and
 `/{provider}/v1/responses`.
+
+[Claude Messages](https://platform.claude.com/docs/en/api/rust/messages) uses
+`POST /v1/messages` for both regular and streaming requests. When converting to
+OpenAI, the proxy preserves inline `system` roles, omits Claude cache hints, and
+includes cache reads and writes in the OpenAI input token count. Message creation
+requires `max_tokens`. A value of `0` requests Claude cache prewarming and
+returns `400` on cross-protocol conversion.
+
+`POST /v1/messages/count_tokens` uses a `messages` or `llmapi` upstream. Model
+aliases and allowlists apply. The request needs no `max_tokens`. A pool skips
+incompatible members. If no provider supports counting, the proxy returns `400`.
+Counting does not generate a reply or write to the token usage database.
+
+```bash
+curl http://127.0.0.1:8080/anthropic/v1/messages/count_tokens \
+  -H "x-api-key: $LLMAPI_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello"}]}'
+```
 
 Enable [DeepSeek Search and Fetch](https://api-docs.deepseek.com/guides/search/)
 independently under each provider's `tools` table. Both default to disabled.

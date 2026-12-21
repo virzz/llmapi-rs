@@ -95,10 +95,23 @@ journalctl --user -u llmapi.service -f
 | OpenAI Chat        | `/chat/completions` | `/{provider}/chat/completions` |
 | OpenAI Responses   | `/responses`        | `/{provider}/responses`        |
 | Anthropic Messages | `/messages`         | `/{provider}/messages`         |
+| Anthropic Token Count | `/messages/count_tokens` | `/{provider}/messages/count_tokens` |
 | DeepSeek Search    | `/tools/search`     | `/{provider}/tools/search`     |
 | DeepSeek Fetch     | `/tools/fetch`      | `/{provider}/tools/fetch`      |
 
 以上路由均支持 `/v1`，例如 `/v1/responses` 和 `/{provider}/v1/responses`。
+
+[Claude Messages](https://platform.claude.com/docs/en/api/rust/messages) 的普通请求和流式请求都使用 `POST /v1/messages`。转给 OpenAI 时，代理保留消息中的 `system` 角色，省略 Claude 专属的缓存提示，并将缓存读取和写入计入 OpenAI 的输入 token 数。创建消息需要 `max_tokens`，其中 `0` 表示仅预热 Claude 缓存，跨协议转换时返回 `400`。
+
+`POST /v1/messages/count_tokens` 由 `messages` 或 `llmapi` 上游计数，支持模型别名和允许列表，无需 `max_tokens`。负载均衡会跳过不支持计数的成员。没有兼容上游时返回 `400`。计数请求不会生成回复或写入 token 用量。
+
+```bash
+curl http://127.0.0.1:8080/anthropic/v1/messages/count_tokens \
+  -H "x-api-key: $LLMAPI_API_KEY" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello"}]}'
+```
 
 [DeepSeek 网页搜索与抓取](https://api-docs.deepseek.com/zh-cn/guides/search/) 在每个 provider 的 `tools` 下分别开启。两个开关默认关闭，设为 `false` 或省略即可关闭对应接口，不影响对话中的工具调用。
 

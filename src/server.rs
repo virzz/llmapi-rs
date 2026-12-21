@@ -1713,11 +1713,119 @@ providers:
     }
 
     #[tokio::test]
+    async fn anthropic_count_tokens_uses_native_members_and_model_policy() {
+        let (upstream, captured) = start_upstream(json!({"input_tokens": 42})).await;
+        let mut config = test_config(&format!("{upstream}/v1"));
+        let provider = config
+            .providers
+            .get_mut("anthropic")
+            .unwrap()
+            .as_upstream_mut()
+            .unwrap();
+        provider.models = vec!["claude-sonnet".into()];
+        provider
+            .model_aliases
+            .insert("fast".into(), "claude-sonnet".into());
+        config.providers.insert(
+            "pool".into(),
+            ProviderConfig::lb(vec!["openai".into(), "anthropic".into()]),
+        );
+        let proxy = start_proxy(config).await;
+        let client = reqwest::Client::new();
+        let mut body = json!({
+            "model": "fast", "messages": [{"role":"user","content":"hello"}],
+            "system":"Be brief", "cache_control":{"type":"ephemeral"},
+            "tools":[{"type":"web_fetch_20260318","name":"web_fetch"}]
+        });
+        for path in [
+            "/anthropic/v1/messages/count_tokens",
+            "/pool/messages/count_tokens",
+        ] {
+            let response = client
+                .post(format!("http://{proxy}{path}?beta=true"))
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "test-beta")
+                .header("anthropic-workspace-id", "wrkspc_1")
+                .header("anthropic-user-profile-id", "user_1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"input_tokens":42})
+            );
+            let request = captured.lock().await.take().unwrap();
+            assert_eq!(request.uri, "/v1/messages/count_tokens?beta=true");
+            assert_eq!(request.headers["x-api-key"], "sk-anthropic");
+            assert_eq!(request.headers["anthropic-beta"], "test-beta");
+            assert_eq!(request.headers["anthropic-workspace-id"], "wrkspc_1");
+            assert_eq!(request.headers["anthropic-user-profile-id"], "user_1");
+            let mut expected = body.clone();
+            expected["model"] = json!("claude-sonnet");
+            assert_eq!(request.body, expected);
+        }
+        body["model"] = json!("not-allowed");
+        for path in [
+            "/v1/messages/count_tokens",
+            "/anthropic/messages/count_tokens",
+        ] {
+            let response = client
+                .post(format!("http://{proxy}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.json::<Value>().await.unwrap()["type"], "error");
+        }
+        assert!(captured.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn anthropic_cache_prewarming_never_becomes_a_generation_request() {
+        let (upstream, captured) =
+            start_upstream(json!({"content":[],"stop_reason":"max_tokens"})).await;
+        let proxy = start_proxy(test_config(&upstream)).await;
+        let client = reqwest::Client::new();
+        let mut body = json!({"model":"claude","messages":[{"role":"user","content":"example"}],"cache_control":{"type":"ephemeral"}});
+        let missing_limit = client
+            .post(format!("http://{proxy}/messages"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_limit.status(), StatusCode::BAD_REQUEST);
+        body["max_tokens"] = json!(0);
+        for path in ["/messages", "/openai/messages"] {
+            let response = client
+                .post(format!("http://{proxy}{path}"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(captured.lock().await.is_none());
+        let response = client
+            .post(format!("http://{proxy}/anthropic/messages"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(captured.lock().await.as_ref().unwrap().body, body);
+    }
+
+    #[tokio::test]
     async fn anthropic_messages_to_default_chat_provider() {
         let (upstream, captured) = start_upstream(json!({
             "id": "chatcmpl_2",
             "model": "deepseek-chat",
-            "choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}]
+            "choices": [{"message": {"content": "hello"}, "finish_reason": "stop"}],
+            "usage":{"prompt_tokens":20,"prompt_tokens_details":{"cached_tokens":8},
+                      "completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":3}}
         }))
         .await;
         let proxy = start_proxy(test_config(&upstream)).await;
@@ -1726,7 +1834,9 @@ providers:
             .post(format!("http://{proxy}/messages"))
             .json(&json!({
                 "model": "deepseek-chat",
-                "messages": [{"role": "user", "content": "hi"}],
+                "messages": [{"role": "user", "content": "hi"}, {"role":"system","content":"Use plain text"}],
+                "cache_control":{"type":"ephemeral"},
+                "output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}},
                 "max_tokens": 128
             }))
             .send()
@@ -1737,10 +1847,17 @@ providers:
         let output: Value = response.json().await.unwrap();
         assert_eq!(output["type"], "message");
         assert_eq!(output["content"][0]["text"], "hello");
+        assert_eq!(output["usage"]["input_tokens"], 12);
+        assert_eq!(output["usage"]["cache_read_input_tokens"], 8);
         assert_eq!(
-            captured.lock().await.as_ref().unwrap().uri.path(),
-            "/chat/completions"
+            output["usage"]["output_tokens_details"]["thinking_tokens"],
+            3
         );
+        let request = captured.lock().await.take().unwrap();
+        assert_eq!(request.uri.path(), "/chat/completions");
+        assert_eq!(request.body["messages"][1]["role"], "system");
+        assert!(request.body.get("cache_control").is_none());
+        assert!(request.body["response_format"]["json_schema"]["name"].is_string());
     }
 
     #[tokio::test]
@@ -2547,7 +2664,8 @@ providers:
             ],
             "stop_reason": "tool_use",
             "stop_sequence": null,
-            "usage": {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 4}
+            "usage": {"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 4,
+                      "cache_creation_input_tokens": 2, "output_tokens_details": {"thinking_tokens": 3}}
         }))
         .await;
         let proxy = start_proxy(test_config(&upstream)).await;
@@ -2601,7 +2719,12 @@ providers:
                 .get("encrypted_index")
                 .is_none()
         );
-        assert_eq!(output["usage"]["prompt_tokens"], 12);
+        assert_eq!(output["usage"]["prompt_tokens"], 18);
+        assert_eq!(output["usage"]["total_tokens"], 23);
+        assert_eq!(
+            output["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            3
+        );
         assert_eq!(output["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
 
         let request = captured.lock().await;
@@ -2615,8 +2738,10 @@ providers:
         assert_eq!(body["tool_choice"]["disable_parallel_tool_use"], true);
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
-        assert_eq!(body["output_config"]["format"]["type"], "json_schema");
-        assert_eq!(body["output_config"]["format"]["name"], "answer");
+        assert_eq!(
+            body["output_config"]["format"],
+            json!({"type":"json_schema","schema":{"type":"object"}})
+        );
     }
 
     #[tokio::test]
@@ -2744,7 +2869,7 @@ providers:
             "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"weather\",\"input\":{}}}\n\n",
             "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}\n\n",
             "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":3,\"output_tokens_details\":{\"thinking_tokens\":2}}}\n\n",
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
         let midpoint = stream.len() / 2;
@@ -2785,6 +2910,11 @@ providers:
         );
         assert_eq!(completed["response"]["usage"]["input_tokens"], 6);
         assert_eq!(completed["response"]["usage"]["output_tokens"], 3);
+        assert_eq!(completed["response"]["usage"]["total_tokens"], 9);
+        assert_eq!(
+            completed["response"]["usage"]["output_tokens_details"]["reasoning_tokens"],
+            2
+        );
     }
 
     #[tokio::test]
