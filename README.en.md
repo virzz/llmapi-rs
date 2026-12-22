@@ -46,7 +46,7 @@ llmapi version # also --version or -v; version comes from CARGO_PKG_VERSION
 llmapi list # aliases: ls, l
 llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <END>]
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
-llmapi models [provider | --all | -a] [--timeout <seconds>] # alias: m
+llmapi models [provider | --all | -a] [--upstream | --up] [--timeout <seconds>] # alias: m
 llmapi completion [bash|elvish|fish|powershell|zsh] # alias: comp
 llmapi generate-config # print an example configuration to stdout
 llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # alias: a
@@ -71,18 +71,24 @@ provider, `check` tries members in configuration order starting from the first
 one, reports the member and attempt count that answered, and uses the same
 failure classification as request routing.
 
-`models` (alias `m`) lists the model IDs a provider currently exposes without
-starting the server. It uses the provider named by the argument, or the
-configured default when omitted; `--all` or `-a` lists every provider. The
-command requests `GET /models` and applies the provider's configured `models`
-allow-list. Aliases defined in `alias` are listed as well, and they are exempt
-from the allow-list filter, matching `/models`. It groups
-output by provider: each provider gets its own
-heading section and its models are listed in a single column. It exits with a
-non-zero status on failure. For a load-balancer provider, `models` tries members
-in configuration order and uses the first member that answers, sharing the
-provider's time budget across those attempts. `--timeout` defaults to 30 seconds
-and is the budget for each provider.
+`models` (alias `m`) requests `GET /models` directly without starting the server.
+Omit the provider name to use the configured default, or pass `--all` or `-a`
+to query every provider. By default, the command applies the local `models`
+allow-list and includes configured aliases. Use `--upstream` (alias `--up`) to
+list all original upstream IDs without local filtering or added aliases. This
+affects only the listing and leaves proxy access rules unchanged.
+
+```bash
+llmapi models deepseek --upstream
+llmapi m deepseek --up
+llmapi models --all --upstream
+```
+
+Output is grouped by provider with one model per row. The command exits with
+a non-zero status on failure. For a load balancer, it uses the first successful
+member in configuration order. `--upstream` reads all pages of an Anthropic
+catalog. Member attempts and page requests share the provider's `--timeout`
+budget, which defaults to 30 seconds.
 
 `completion` writes a shell completion script to stdout. With no shell
 argument, it uses the current shell when detected, or Bash otherwise.
@@ -304,8 +310,8 @@ When a client requests an alias, the proxy replaces the request body's `model`
 with the upstream model ID before forwarding. This also applies to WebSocket
 requests and load-balanced member requests. The `models` allow-list accepts the
 requested name, the resolved upstream model ID, and any alias defined in the
-configuration. A configured alias always appears as its own model item in
-`/models` and in the `models` command, even when the allow-list only names the
+configuration. A configured alias appears as its own model item in
+`/models` and in the default `models` listing, even when the allow-list only names the
 model it points at, because generation accepts configured aliases either way;
 bundled aliases (such as `deepseek-chat`) get no such exemption and disappear
 when the allow-list omits them. Inside `metadata.<model-id>`, `contextWindow`,

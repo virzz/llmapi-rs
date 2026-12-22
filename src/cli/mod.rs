@@ -129,6 +129,9 @@ pub(crate) struct ModelsArgs {
     /// List models for every configured provider
     #[arg(short, long, conflicts_with = "provider")]
     all: bool,
+    /// List all upstream model IDs without local allow-list filtering or aliases
+    #[arg(long, visible_alias = "up")]
+    upstream: bool,
     /// Request timeout per provider in seconds
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,

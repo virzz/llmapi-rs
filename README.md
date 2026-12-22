@@ -38,7 +38,7 @@ llmapi version # 也可使用 --version 或 -v；版本来自 CARGO_PKG_VERSION
 llmapi list # 别名 ls、l
 llmapi usage [--name <provider>] [--date <YYYY-MM-DD> | --date-range <START> <END>]
 llmapi check [provider | --all | -a] [--model <model>] [--timeout <seconds>]
-llmapi models [provider | --all | -a] [--timeout <seconds>] # 别名 m
+llmapi models [provider | --all | -a] [--upstream | --up] [--timeout <seconds>] # 别名 m
 llmapi completion [bash|elvish|fish|powershell|zsh] # 别名: comp
 llmapi generate-config # 输出示例配置到 stdout
 llmapi add <name> --type <chat|responses|messages|llmapi> --baseurl <url> [--apikey|--apikey-stdin] # 别名 a
@@ -54,7 +54,15 @@ llmapi daemon start|stop|restart|status|uninstall|remove
 
 `check` 在不启动服务的情况下探测 provider。使用参数指定的 provider；省略参数时使用配置的默认 provider。不带 `--model` 时请求 `GET /models` 并报告模型数量；带 `--model` 时改为发送一个最小补全请求。命令会输出 provider、状态、延迟和简短响应摘要，并在传输错误或非 2xx 响应时以非零状态退出。`--timeout` 默认 30 秒，是本次命令的总时间预算。对负载均衡 provider，`check` 从首成员开始按配置顺序探测，输出最终响应的成员和尝试次数，并使用与请求路由相同的失败分类。
 
-`models`（别名 `m`）在不启动服务的情况下列出 provider 当前暴露的模型 ID。使用参数指定的 provider；省略参数时使用配置的默认 provider，`--all` 或 `-a` 列出所有 provider。命令请求 `GET /models`，并应用 provider 配置的 `models` 允许列表；配置了 `alias` 时会同时列出别名，且这些别名不受允许列表过滤（与 `/models` 一致）。按 provider 分组输出，每个 provider 一个标题段，模型单独成列。遇到失败时以非零状态退出。对负载均衡 provider，`models` 从首成员开始按配置顺序尝试并取第一个成功的成员目录，成员共享该 provider 的时间预算。`--timeout` 默认 30 秒，是每个 provider 的时间预算。
+`models`（别名 `m`）直接请求上游 `GET /models`，无需启动服务。省略名称时查询默认 provider，`--all` 或 `-a` 查询所有 provider。默认应用本地 `models` 允许列表，并列出配置的 `alias`。`--upstream`（别名 `--up`）列出上游返回的全部原始模型 ID，跳过本地过滤和别名添加。此选项只影响本次查询，不改变代理的模型访问限制。
+
+```bash
+llmapi models deepseek --upstream
+llmapi m deepseek --up
+llmapi models --all --upstream
+```
+
+输出按 provider 分组，每个模型占一行。遇到失败时以非零状态退出。对负载均衡 provider，`models` 按配置顺序取第一个成功成员的目录。`--upstream` 会读取 Anthropic 目录的所有分页。`--timeout` 默认为 30 秒，同一 provider 的成员尝试和分页请求共用这段时间。
 
 `completion` 将 shell 补全脚本写入 stdout。未指定 shell 参数时使用检测到的当前 shell，否则使用 Bash。
 
@@ -185,7 +193,7 @@ maxTokens = 16384
 input = ["text", "image"]
 ```
 
-客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表接受客户端请求名、别名解析后的上游模型 ID，以及配置中显式定义的别名。配置的别名始终作为独立的模型条目出现在 `/models` 和 `models` 命令里，即使允许列表只点名了它指向的模型（因为生成请求始终接受配置别名）；内置别名（如 `deepseek-chat`）不具备这一豁免，未在允许列表中时不会出现。`metadata.<model-id>` 里的 `contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；没有在 `metadata` 中列出的模型保持上游值，别名条目（配置别名或内置别名，如 `deepseek-chat`）继承其指向模型的 `metadata`。所有覆盖都只影响已配置的字段，其余字段仍保留上游值，上游缺失的字段再使用内置默认元数据补齐。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。目录中每个模型条目都带 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite` 四个字段），上游或内置元数据提供时保留其值、缺失时补 `0`，供客户端无需判断字段是否存在就能读取单价；因为目录总会被补齐，`/models` 通常不再复用上游 `ETag`，只有上游目录本就带完整 `cost` 时才原样透传。
+客户端请求别名时，代理在转发前把请求体中的 `model` 替换为对应的上游模型 ID；WebSocket 请求和负载均衡成员请求同样适用。`models` 允许列表接受客户端请求名、别名解析后的上游模型 ID，以及配置中显式定义的别名。配置的别名作为独立的模型条目出现在 `/models` 和 `models` 命令的默认输出里，即使允许列表只点名了它指向的模型（因为生成请求始终接受配置别名）；内置别名（如 `deepseek-chat`）不具备这一豁免，未在允许列表中时不会出现。`metadata.<model-id>` 里的 `contextWindow`、`maxTokens`、`input` 和 `reasoning` 分别覆盖 `/models` 目录中的 `context_window`、`max_output_tokens`、`input_modalities` 和 `reasoning`；没有在 `metadata` 中列出的模型保持上游值，别名条目（配置别名或内置别名，如 `deepseek-chat`）继承其指向模型的 `metadata`。所有覆盖都只影响已配置的字段，其余字段仍保留上游值，上游缺失的字段再使用内置默认元数据补齐。配置任一别名或元数据后，目录响应不再直接透传上游原始内容，也不再复用 `ETag`。目录中每个模型条目都带 `cost` 对象（`input`、`output`、`cacheRead`、`cacheWrite` 四个字段），上游或内置元数据提供时保留其值、缺失时补 `0`，供客户端无需判断字段是否存在就能读取单价；因为目录总会被补齐，`/models` 通常不再复用上游 `ETag`，只有上游目录本就带完整 `cost` 时才原样透传。
 
 `GET /models` 和 `GET /v1/models`（也支持 `/{provider}` 前缀，以及 `/backend-api/codex/v1` 这类多段客户端基础路径）接受上游 OpenAI `data` 或 Codex `models` 列表，并按所选 provider 的模型限制过滤。Codex 请求（通过 `client_version` 或 Codex User-Agent 识别）收到 `models`；其他客户端收到 OpenAI `data`。转换结果与 [DeepSeek 模型列表格式](https://api-docs.deepseek.com/zh-cn/api/list-models) 对齐：补齐 `name`、`context_window`、`max_input_tokens`、`max_output_tokens`、`input_modalities`、`output_modalities`、`api_capabilities`，并把 Codex 的推理档位或 `reasoning_effort` 归一化为 `effort.supported_levels` 与 `effort.default_level`。内置默认元数据会补齐上游缺失的字段：`deepseek-flash`、`deepseek-v4-pro`、`tencent/hy4`、`tencent/hy4-flash` 对所有 provider 生效，`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-terra`、`gpt-6-luna` 则按 provider 区分（`openai-chat`/`openai-responses`/`llmapi` 使用 `openai` 版本，`codex` 使用 `openai-codex` 版本）；内置模型条目里的 `alias` 映射会以别名 ID 和显示名暴露为额外模型（例如 `deepseek-flash-cyber = "Deepseek Flash Cyber"`），并继承目标模型的元数据，仅当上游已提供目标模型时才会出现；未命中内置表的模型保持上游原样；其中仍缺少 `context_window` 或 `max_output_tokens` 的模型，会按 `owned_by`（或 `author/slug` 形式的模型 ID）向 `https://openrouter.ai/api/v1/model/{author}/{slug}` 查询公开元数据，只补缺、不覆盖上游字段，并按进程缓存（命中 24 小时、未找到 1 小时）。
 

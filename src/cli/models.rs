@@ -26,7 +26,6 @@ impl Cmd {
         if config.providers.is_empty() {
             bail!("no providers configured");
         }
-        let timeout = Duration::from_secs(args.timeout);
         let targets: Vec<(&str, &ProviderConfig)> = if args.all {
             config
                 .providers
@@ -40,17 +39,22 @@ impl Cmd {
         let mut sections = Vec::new();
         let mut failures = Vec::new();
         for (name, provider) in targets {
-            let body =
-                match Self::list_models(name, provider, &config, codex_headers.as_ref(), timeout)
-                    .await
-                {
-                    Ok(models) if models.is_empty() => "(no models)".to_string(),
-                    Ok(models) => format_models_body(&models),
-                    Err(error) => {
-                        failures.push(format!("{name}: {error:#}"));
-                        "(error)".to_string()
-                    }
-                };
+            let body = match Self::list_models(
+                name,
+                provider,
+                &config,
+                codex_headers.as_ref(),
+                args,
+            )
+            .await
+            {
+                Ok(models) if models.is_empty() => "(no models)".to_string(),
+                Ok(models) => format_models_body(&models),
+                Err(error) => {
+                    failures.push(format!("{name}: {error:#}"));
+                    "(error)".to_string()
+                }
+            };
             sections.push(format!("{name}\n{body}"));
         }
         println!("{}", sections.join("\n\n"));
@@ -65,12 +69,12 @@ impl Cmd {
         provider: &ProviderConfig,
         config: &Config,
         codex_headers: Option<&HeaderMap>,
-        timeout: Duration,
+        args: &ModelsArgs,
     ) -> Result<Vec<String>> {
         match provider {
             ProviderConfig::Upstream(upstream) => {
                 let client = probe_client()?;
-                fetch_models(&client, upstream, codex_headers, timeout).await
+                fetch_models(&client, upstream, codex_headers, args).await
             }
             ProviderConfig::Lb(lb) => {
                 // One member probe equals one upstream request: no redirects
@@ -81,7 +85,7 @@ impl Cmd {
                     .retry(reqwest::retry::never())
                     .build()
                     .context("build HTTP client")?;
-                let deadline = Instant::now() + timeout;
+                let deadline = Instant::now() + Duration::from_secs(args.timeout);
                 let mut failures = Vec::new();
                 let mut attempts = 0;
                 for member in &lb.members {
@@ -129,8 +133,9 @@ impl Cmd {
                         ));
                         continue;
                     }
-                    let secrets = probe_secrets(upstream, codex_headers);
-                    let models = collect_models(probe, upstream, &secrets)
+                    let models = collect_models(
+                        &client, upstream, codex_headers, probe, deadline, Some(header_timeout), args.upstream,
+                    )
                     .await
                     .with_context(|| {
                         format!(
@@ -152,14 +157,15 @@ impl Cmd {
     }
 }
 
-/// Fetch the upstream model catalog for a single provider and return the model
-/// IDs it exposes, honoring the provider's configured allow-list.
+/// Fetch a single provider's model catalog.
 async fn fetch_models(
     client: &reqwest::Client,
     upstream: &UpstreamConfig,
     codex_headers: Option<&HeaderMap>,
-    timeout: Duration,
+    args: &ModelsArgs,
 ) -> Result<Vec<String>> {
+    let timeout = Duration::from_secs(args.timeout);
+    let deadline = Instant::now() + timeout;
     let probe = send_probe(
         client,
         upstream,
@@ -170,17 +176,58 @@ async fn fetch_models(
         None,
     )
     .await?;
-    let secrets = probe_secrets(upstream, codex_headers);
-    collect_models(probe, upstream, &secrets).await
+    collect_models(
+        client,
+        upstream,
+        codex_headers,
+        probe,
+        deadline,
+        None,
+        args.upstream,
+    )
+    .await
 }
 
-/// Read the catalog and apply the provider's configured allow-list.
 async fn collect_models(
-    first: ProbeResponse,
+    client: &reqwest::Client,
     upstream: &UpstreamConfig,
-    secrets: &[String],
+    codex_headers: Option<&HeaderMap>,
+    first: ProbeResponse,
+    deadline: Instant,
+    header_timeout: Option<Duration>,
+    upstream_only: bool,
 ) -> Result<Vec<String>> {
-    let mut ids = read_models_page(first.response, secrets).await?;
+    let secrets = probe_secrets(upstream, codex_headers);
+    let mut page = read_models_page(first.response, &secrets).await?;
+    if upstream_only {
+        let mut ids: Vec<_> = model_ids(&page).map(str::to_owned).collect();
+        // Anthropic paginates /models. Keep the selected member and timeout budget.
+        while upstream.protocol == Protocol::Anthropic && page["has_more"] == true {
+            let cursor = page["last_id"]
+                .as_str()
+                .context("missing last_id in paginated models response")?;
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("after_id", cursor)
+                .finish();
+            let remaining = remaining_budget(deadline)?;
+            let next = send_probe(
+                client,
+                upstream,
+                codex_headers,
+                None,
+                Some(remaining),
+                header_timeout.map(|limit| limit.min(remaining)),
+                Some(&query),
+            )
+            .await?;
+            page = read_models_page(next.response, &secrets).await?;
+            ids.extend(model_ids(&page).map(str::to_owned));
+        }
+        return Ok(ids);
+    }
+    let mut ids: Vec<_> = model_ids(&page)
+        .map(|id| id.strip_prefix("models/").unwrap_or(id).to_owned())
+        .collect();
     for alias in upstream.model_aliases.keys() {
         if !ids.iter().any(|id| id == alias) {
             ids.push(alias.clone());
@@ -198,8 +245,7 @@ async fn collect_models(
     Ok(ids)
 }
 
-/// Read one model catalog page, returning its model IDs.
-async fn read_models_page(response: reqwest::Response, secrets: &[String]) -> Result<Vec<String>> {
+async fn read_models_page(response: reqwest::Response, secrets: &[String]) -> Result<Value> {
     let status = response.status();
     if !status.is_success() {
         let detail = match proxy::read_upstream_body(response, proxy::MAX_ERROR_BODY_BYTES).await {
@@ -209,8 +255,7 @@ async fn read_models_page(response: reqwest::Response, secrets: &[String]) -> Re
         bail!("upstream status {status}: {detail}");
     }
     let body = read_probe_body(response).await?;
-    let value: Value = serde_json::from_slice(&body).context("parse models response")?;
-    Ok(model_ids(&value))
+    serde_json::from_slice(&body).context("parse models response")
 }
 
 fn format_models_body(models: &[String]) -> String {
@@ -222,24 +267,19 @@ fn format_models_body(models: &[String]) -> String {
     table.to_string()
 }
 
-fn model_ids(value: &Value) -> Vec<String> {
-    let entries = value
+fn model_ids(value: &Value) -> impl Iterator<Item = &str> {
+    value
         .get("data")
         .and_then(Value::as_array)
-        .or_else(|| value.get("models").and_then(Value::as_array));
-    let Some(entries) = entries else {
-        return Vec::new();
-    };
-    entries
-        .iter()
+        .or_else(|| value.get("models").and_then(Value::as_array))
+        .into_iter()
+        .flatten()
         .filter_map(|entry| {
             entry
                 .get("id")
                 .or_else(|| entry.get("slug"))
                 .and_then(Value::as_str)
-                .map(|id| id.strip_prefix("models/").unwrap_or(id).to_string())
         })
-        .collect()
 }
 
 #[cfg(test)]
